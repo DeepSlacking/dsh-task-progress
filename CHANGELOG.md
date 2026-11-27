@@ -2,6 +2,28 @@
 
 All notable changes to `dsh-task-progress` are documented here. GitHub Releases are created from the matching section of this file by the `Release` workflow.
 
+## [0.9.0] - 2026-11-27
+
+### Added
+
+- The rail and the expanded node list can now hold more than 100 nodes: the Host keeps up to 500 per turn while the stable `seq` numbering continues.
+- Node folding follows the strip's real pixel width (measured with a ResizeObserver): nodes closer than a node diameter share one counted node on a short strip, return to their own percentage positions when the strip grows, and fold again when it shrinks.
+- The evaluator digest now carries the turn's first plan statement, per-tool call counts and the last six tool results (including failures), so estimates can weigh evidence instead of narration.
+- Evaluations are activity-gated: an idle turn reuses its last estimate, and a steady percentage (<2 point rise) with a related milestone only updates the open node; new nodes require new activity plus a clearly different milestone. Numbered milestones and one-character variants stay distinct.
+- Recorded node percentages never move backwards: a lower estimate is clamped to the last finished node, and rails from older builds are repaired with a correction record.
+- A normally completed turn closes its last node at 100% only when the jump is at most 25 points (or the rail has just node 0); a larger gap keeps the real percentage and the Sidebar header shows a Done badge instead of fabricating 38% → 100%. Early-ended turns still keep their last percentage.
+- A counted cluster's hover card emphasises each member's label in bold primary text between its number and percentage.
+- The side-channel evaluation cadence adapts to turn age — about 60 s for the first three minutes, then `judgeIntervalMs` (default 180 s) — and only runs after new turn activity, so idle stretches neither spend tokens nor add nodes.
+- Turns that end early (user abort, timeout, model/network error) keep their last percentage and are labelled 提前结束 / Ended early instead of jumping to 100%; the finished node panel shows the same label.
+
+### Fixed
+
+- Node hover cards are now drawn in a viewport-level layer so appearance themes can no longer clip them; their surface, label, border, accent, blur, typography and font stack are resolved from the active theme around the node on every hover, so they are light in light modes, dark in dark modes, and match the 0.8.2 card (overlay surface, border-l1, inherited font) — the Settings preview uses the same path.
+- The current node stays centered on the fill head: the fill is exactly the percentage (no 2% minimum), track hover only grows vertically, and edge nodes are kept inside the rail.
+- A 0% turn (for example node 0 is the current node) no longer paints a 2% minimum fill: zero stays empty, and the fill always matches the current percentage exactly.
+- The simple-task rule now has one implementation: the Host evaluates it per live session and serves the flag on the read-only route; the client consumes that flag instead of mirroring the thresholds and logic.
+- Evaluator failures now back off per session (60 s, doubling, capped at 15 minutes) instead of pausing the evaluator for every session for five minutes after three failures.
+
 ## [0.8.2] - 2026-11-26
 
 ### Changed

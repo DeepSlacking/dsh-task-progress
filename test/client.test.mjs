@@ -27,6 +27,11 @@ function makeFakeReact() {
       ]
     },
     useEffect() {},
+    useRef(initial) {
+      const index = cursor++
+      if (!(index in hooks)) hooks[index] = { current: initial }
+      return hooks[index]
+    },
     useSyncExternalStore(_subscribe, getSnapshot) {
       const snapshot = getSnapshot()
       if (external !== null && snapshot !== null && typeof snapshot === 'object' && 'sessions' in snapshot) {
@@ -256,7 +261,7 @@ test('the settings preview grows on hover and opens a sample node card', async (
   let tree = renderSettings()
   const bar = byClass(tree, 'dtp-set-preview-bar')[0]
   assert.ok(bar, 'preview bar rendered')
-  assert.ok(textOf(tree).includes('.dtp-set-preview-bar .dtp-set-track:hover{transform:scale(1.015,1.5)'), 'the track grows on hover')
+  assert.ok(textOf(tree).includes('transform:scaleY(1.5)'), 'the track grows vertically on hover')
   assert.ok(!textOf(tree).includes('.dtp-set-preview-bar:hover{'), 'hovering a sample node does not grow the bar')
   assert.ok(textOf(tree).includes('rgba(255,255,255,.55)'), 'preview hover carries a white glow')
   const nodes = byClass(tree, 'dtp-node')
@@ -499,6 +504,7 @@ test('a simple Q&A shows the quiet note instead of a progress bar', async () => 
     taskChars: 30,
     replyChars: 12,
   }
+  store.simple = { 'session-1': { turn: 5, simple: true } }
   const { render } = await loadDock(store, { byId: {}, projectionsBySession: {} }, progress)
   const tree = render()
   assert.match(textOf(tree), /简单任务/)
@@ -523,9 +529,33 @@ test('one tool call disqualifies a simple-looking turn', async () => {
     taskChars: 30,
     replyChars: 12,
   }
+  store.simple = { 'session-1': { turn: 5, simple: false } }
   const { render } = await loadDock(store, { byId: {}, projectionsBySession: {} }, progress)
   const text = textOf(render())
   assert.doesNotMatch(text, /简单任务/)
+})
+
+test('the Host simple flag only applies to its own turn', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  store.simple = { 'session-1': { turn: 4, simple: true } }
+  const progress = {
+    ...fixture().progress,
+    turn: 5,
+    percent: -1,
+    source: 'none',
+    modelPercent: -1,
+    milestone: '',
+    next: '',
+    done: false,
+    startedAt: now - 20_000,
+    updatedAt: 0,
+    tools: 0,
+    taskChars: 30,
+    replyChars: 12,
+  }
+  const { render } = await loadDock(store, { byId: {}, projectionsBySession: {} }, progress)
+  assert.doesNotMatch(textOf(render()), /简单任务/)
 })
 
 test('the Settings heading shows the running plugin version', async () => {
@@ -656,6 +686,34 @@ test('more than a hundred nodes collapse crowded positions into counted clusters
   assert.ok(tip, 'cluster hover card')
   assert.match(textOf(tip), /个节点/)
   assert.match(textOf(tip), /节点 1\d\d/, 'members keep their stable numbers')
+  assert.ok(byClass(tip, 'dtp-tip-strong').length > 0, 'member labels are emphasised')
+  assert.match(textOf(byClass(tip, 'dtp-tip-strong')[0]), /里程碑 \d+/)
+})
+
+test('the Settings preview opens the same viewport card', async () => {
+  const { store } = fixture()
+  const makeEl = tag => ({
+    tag, style: {}, attrs: {}, children: [],
+    setAttribute(name, value) { this.attrs[name] = value },
+    appendChild(child) { this.children.push(child); return child },
+    getBoundingClientRect() { return { left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 } },
+    offsetWidth: 180, offsetHeight: 60, textContent: '',
+  })
+  const body = makeEl('body')
+  const realDocument = globalThis.document
+  try {
+    const { renderSettings } = await loadDock(store)
+    globalThis.document = { body, documentElement: { lang: 'zh-CN' }, visibilityState: 'visible', createElement: tag => makeEl(tag) }
+    const tree = renderSettings()
+    const node = byClass(tree, 'dtp-node')[0]
+    node.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 }) } })
+    const card = body.children.find(child => child.attrs && child.attrs.role === 'tooltip')
+    assert.ok(card, 'the Settings preview uses the viewport card')
+    const text = JSON.stringify(card.children.map(child => child.textContent ?? ''))
+    assert.match(text, /预览/)
+  } finally {
+    globalThis.document = realDocument
+  }
 })
 
 test('the Settings preview carries the running-node gap rule too', async () => {
@@ -697,6 +755,40 @@ test('the node center/edge settings show the bar color as their default', async 
   assert.match(text, /默认 6/)
 })
 
+test('the node panel marks a completed turn', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  const { renderPanel } = await loadDock(store, {
+    byId: {
+      'session-1': {
+        projectionValues: {
+          taskProgress: { v: 4, turn: 4, percent: 100, source: 'done', done: true, startedAt: now - 60_000, updatedAt: now },
+        },
+      },
+    },
+    projectionsBySession: {},
+  })
+  const text = textOf(renderPanel())
+  assert.match(text, /已完成/)
+  assert.doesNotMatch(text, /提前结束/)
+})
+
+test('the node panel marks an early-ended turn', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  const { renderPanel } = await loadDock(store, {
+    byId: {
+      'session-1': {
+        projectionValues: {
+          taskProgress: { v: 4, turn: 4, percent: 42, source: 'model', done: true, endedEarly: true, startedAt: now - 60_000, updatedAt: now },
+        },
+      },
+    },
+    projectionsBySession: {},
+  })
+  assert.match(textOf(renderPanel()), /提前结束/)
+})
+
 test('a completed rail keeps its total time instead of growing', async () => {
   const { store } = fixture()
   const now = Date.now()
@@ -715,7 +807,104 @@ test('a completed rail keeps its total time instead of growing', async () => {
   assert.match(textOf(renderPanel()), /总用时 1分/)
 })
 
-test('the node-count badge shows the true total past the retained 100 nodes', async () => {
+test('hovering a node shows its card in a viewport layer', async () => {
+  const { store } = fixture()
+  const makeEl = tag => {
+    const el = {
+      tag, style: {}, attrs: {}, children: [],
+      setAttribute(name, value) { this.attrs[name] = value },
+      appendChild(child) { this.children.push(child); return child },
+      getBoundingClientRect() { return { left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 } },
+      offsetWidth: 180, offsetHeight: 60, textContent: '',
+    }
+    return el
+  }
+  const body = makeEl('body')
+  const realDocument = globalThis.document
+  const realWindow = globalThis.window
+  try {
+    const { render } = await loadDock(store)
+    globalThis.document = { body, documentElement: { lang: 'zh-CN' }, visibilityState: 'visible', createElement: tag => makeEl(tag) }
+    const tree = render()
+    const node = byClass(tree, 'dtp-node')[0]
+    node.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 }) } })
+    const card = body.children.find(child => child.attrs && child.attrs.role === 'tooltip')
+    assert.ok(card, 'the viewport card is attached to the body')
+    const text = JSON.stringify(card.children.map(child => child.textContent ?? ''))
+    assert.match(text, /定位问题/, 'the card carries the node label')
+    node.props.onMouseLeave()
+    assert.equal(card.style.display, 'none', 'leaving the node hides the card')
+  } finally {
+    globalThis.document = realDocument
+    globalThis.window = realWindow
+  }
+})
+
+test('neighbouring nodes fold by pixel distance instead of percent buckets', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  store.rails['session-1'] = {
+    turn: 4,
+    startedAt: now - 100_000,
+    steps: [
+      { label: 'a', percent: 20, phase: 'execute', at: now - 90_000, endedAt: now - 80_000, durationMs: 1_000, seq: 0 },
+      { label: 'b', percent: 20.3, phase: 'execute', at: now - 80_000, endedAt: now - 70_000, durationMs: 1_000, seq: 1 },
+      { label: 'c', percent: 20.6, phase: 'execute', at: now - 70_000, endedAt: now - 60_000, durationMs: 1_000, seq: 2 },
+    ],
+  }
+  const { render } = await loadDock(store)
+  const tree = render()
+  assert.equal(byClass(tree, 'dtp-node-cluster').length, 1, 'three close nodes collapse into one')
+  assert.equal(textOf(byClass(tree, 'dtp-node-count')[0]), '3')
+})
+
+test('the fill stays exactly under the current percentage', async () => {
+  const { progress, store } = fixture()
+  const { render } = await loadDock(store, undefined, { ...progress, percent: 1, milestone: '梳理需求' })
+  const fill = byClass(render(), 'dtp-fill')[0]
+  assert.equal(fill.props.style.width, '1%')
+})
+
+test('a zero-percent turn paints no fill', async () => {
+  const { progress, store } = fixture()
+  const { render } = await loadDock(store, undefined, { ...progress, percent: 0, milestone: '梳理需求' })
+  const fill = byClass(render(), 'dtp-fill')[0]
+  assert.equal(fill.props.style.width, '0%')
+})
+
+test('the fallback node card keeps the 0.8.2 tooltip surface', async () => {
+  const { store } = fixture()
+  const { render } = await loadDock(store)
+  const css = textOf(render())
+  assert.ok(css.includes('background:var(--dsw-alias-bg-overlay'), 'the overlay surface token comes first again')
+  assert.ok(css.includes('border:0.5px solid var(--dsw-alias-border-l1'), 'the 0.8.2 border token is back')
+  assert.ok(css.includes('backdrop-filter:blur(10px) saturate(1.05)'), 'the glass blur is unchanged')
+})
+
+test('the expanded list can show more than a hundred nodes', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  const steps = []
+  for (let index = 0; index < 150; index += 1) {
+    steps.push({
+      label: `里程碑 ${index}`,
+      percent: Math.min(90, Math.round(index / 2)),
+      phase: 'execute',
+      at: now - 200_000 + index,
+      endedAt: now - 100_000 + index,
+      durationMs: 1_000,
+      seq: index,
+    })
+  }
+  store.rails['session-1'] = { turn: 4, startedAt: now - 300_000, closedAt: now - 1_000, steps }
+  const { render } = await loadDock(store)
+  let tree = render()
+  byClass(tree, 'dtp-expand')[0].props.onClick()
+  tree = render()
+  assert.ok(byClass(tree, 'dtp-list-row').length > 100, 'the list is not capped at 100')
+})
+
+test('the node-count badge shows the true total past a retained window', async () => {
   const { store } = fixture()
   const now = Date.now()
   const steps = []

@@ -16,17 +16,17 @@ Shows, in the conversation and the sidebar, how far the running task has got: th
 ## Where the progress comes from
 
 - The session's own model can call `report_progress` when it finishes a node: percentage, phase, current node, next step, remaining estimate.
-- When it does not, the Host runs a side-channel evaluation every 4 s (the same model, rate-limited by `judgeIntervalMs`) and fills in the missing nodes.
+- When it does not, the Host scans every 4 s and fills in the missing nodes from a side-channel evaluation of the same model. The cadence adapts to turn age: about 60 s for the first three minutes, then `judgeIntervalMs` (default 180 s); the evaluator is only asked again after new turn activity, and an idle turn reuses its last estimate. The digest includes the plan, per-tool counts and recent tool results (including failures), so estimates can rely on evidence instead of narration.
 - While neither has produced a result the strip stays hidden — it never guesses or flashes.
 
-The large percentage is always the **open turn's own 0–100%**; it does not accumulate across turns.
+The large percentage is always the **open turn's own 0–100%**; it does not accumulate across turns. A turn that ends early (aborted, timed out or failed) keeps its last percentage and is labelled **Ended early** instead of jumping to 100%.
 
 ## Nodes for the turn
 
-- When a new node appears, the previous one leaves a filled node at the last percentage it was seen at; the current node is the outlined node at the current percentage, carrying a slow pulse ripple.
+- When a new node appears, the previous one leaves a filled node at the last percentage it was seen at; the current node is the outlined node at the current percentage, carrying a slow pulse ripple. A rephrased report for the same work updates the current node instead of adding a duplicate, and recorded percentages never drop — a lower estimate is clamped and shown as a correction.
 - Hovering a node shows its number, final percentage, text, phase, duration (or elapsed time) and finish time.
-- Node numbers are assigned by the Host and keep increasing: the rail keeps only the newest 100 nodes, but numbers never restart after 100. Node 0 is fixed at 0% — it exists before any real work.
-- Crowded nodes are grouped into counted nodes by percentage; hovering lists the members, and dots never leave the rail.
+- Node numbers are assigned by the Host and keep increasing: the rail keeps up to 500 nodes, but numbers never restart. Node 0 is fixed at 0% — it exists before any real work.
+- Crowded nodes are grouped into counted nodes by the strip's real pixel width (folded on a short strip, unfolded again as it grows); hovering lists the members, and dots never leave the rail.
 - The "节点 N" button on the second row expands the list: the current node first, then the finished nodes in time order (number, percentage, phase, duration, finish time); the list is 180 px tall and scrolls internally.
 - Node appearance is configurable in **Settings → Task progress**: node size 4–16 px and four colors — finished edge/center and running edge/center. The finished center and running edge follow the bar color by default.
 
@@ -53,4 +53,4 @@ A turn with no tool calls, no node reports, and elapsed time and character count
 ## Known limits
 
 - Rails live in Host process memory: a page refresh keeps them, but after DSH restarts the nodes of earlier turns are gone.
-- A turn keeps its newest 100 nodes (stable numbers and the total are unaffected); older nodes are no longer drawn individually.
+- A turn keeps up to 500 nodes (stable numbers and the total are unaffected); older nodes are no longer drawn individually. The strip folds or unfolds nodes by its real pixel width.

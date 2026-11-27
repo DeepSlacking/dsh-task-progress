@@ -20,7 +20,7 @@
  */
 
 import { applyProgress, BLANK, isSimpleTurn, PHASES, progressSchema, shouldOfferProgressTool } from './lib/progress.js'
-import { buildDigest, buildJudgeInput, JUDGE_SYSTEM, parseJudgement } from './lib/judge.js'
+import { activitySignature, adaptiveJudgeGap, buildDigest, buildJudgeInput, judgeBackoffMs, JUDGE_SYSTEM, parseJudgement } from './lib/judge.js'
 import { closeRail, observeRail, railNeedsRescale, rescaleRail } from './lib/steps.js'
 import { readFileSync } from 'node:fs'
 
@@ -176,7 +176,7 @@ export async function apply(ctx, config) {
     todoBaseline: config?.todoBaseline !== false,
     judge: config?.judge !== false,
     // Minimum gap between two evaluator calls for one session.
-    judgeIntervalMs: clampInt(config?.judgeIntervalMs, 30_000, 600_000, 120_000),
+    judgeIntervalMs: clampInt(config?.judgeIntervalMs, 30_000, 600_000, 180_000),
     // Simple-question mode: a turn with no tool call, no report, and short
     // duration/text is not evaluated and gets no node rail. The client syncs
     // the Settings values here with a POST.
@@ -272,9 +272,13 @@ export async function apply(ctx, config) {
   // One milestone rail per session, also keyed by turn. A new milestone closes
   // the open step, which is what the page draws as a completed node.
   const rails = new Map()
-    const lastSeenAt = new Map()
+  const lastSeenAt = new Map()
+  // Host-computed simple-task flags; the only place the rule is evaluated.
+  const simpleTurns = new Map()
   const inFlight = new Set()
   const lastCallAt = new Map()
+  // Activity signature of the last successful evaluation, per session.
+  const lastJudgeActivity = new Map()
   // Sessions whose newest milestone fell below the previous one, and the last
   // time a rescale was attempted (attempts are rate-limited, not just successes).
   const pendingRescore = new Set()
@@ -288,8 +292,7 @@ export async function apply(ctx, config) {
     const prev = rail.steps[rail.steps.length - 2]
     return String(rail.turn) + ':' + rail.steps.length + ':' + String(last?.percent) + ':' + String(prev?.percent)
   }
-  let failures = 0
-  let lastFailureAt = 0
+  const judgeFailures = new Map()
 
   ctx.inject(['sessions', 'llm'], (child) => {
     const sessions = child.sessions
@@ -372,7 +375,7 @@ export async function apply(ctx, config) {
           }
         }
         if (nodes !== undefined) lastRescoreKey.set(session.id, rescoreKey(rails.get(session.id)))
-        failures = 0
+        judgeFailures.delete(session.id)
       } finally {
         clearTimeout(timer)
       }
@@ -405,8 +408,6 @@ export async function apply(ctx, config) {
 
     /** One pass over the live sessions. */
     const sweep = async () => {
-      const sweepStartedAt = Date.now()
-      if (failures >= 3 && sweepStartedAt - lastFailureAt < 300_000) return
       let live
       try {
         live = sessions.list()
@@ -425,18 +426,22 @@ export async function apply(ctx, config) {
         if (state === undefined || state === null || state.turn <= 0) {
           judgements.delete(session.id)
           pendingRescore.delete(session.id)
+          simpleTurns.delete(session.id)
           continue
         }
+        // The client only consumes this flag: a single implementation of the
+        // simple-task rule keeps both halves from drifting apart.
+        simpleTurns.set(session.id, { turn: state.turn, simple: isSimpleTurn(state, Date.now(), settings.simple) })
         if (state.done) {
           // Close the last node at the turn end and keep the rail: the completed
           // message footer and the right Sidebar read it after the turn is over.
           // The next turn's first observation replaces it.
           const rail = rails.get(session.id)
           if (rail !== undefined) {
-            const closed = closeRail(rail, state.updatedAt > 0 ? state.updatedAt : Date.now())
+            const closed = closeRail(rail, state.updatedAt > 0 ? state.updatedAt : Date.now(), state.endedEarly !== true)
             if (closed !== rail) rails.set(session.id, closed)
           }
-          judgements.delete(session.id)
+          if (state.endedEarly !== true) judgements.delete(session.id)
           pendingRescore.delete(session.id)
           continue
         }
@@ -444,7 +449,7 @@ export async function apply(ctx, config) {
         lastSeenAt.set(session.id, now)
         // A quick question needs no second opinion and no rail: skip the judge
         // call (that is the token saving), the observation, and any stale rail.
-        if (isSimpleTurn(state, now, settings.simple)) {
+        if (simpleTurns.get(session.id)?.simple === true) {
           judgements.delete(session.id)
           pendingRescore.delete(session.id)
           continue
@@ -454,16 +459,29 @@ export async function apply(ctx, config) {
         // pending rescale bypasses both gates: it is a one-off correction.
         const modelFresh = state.source === 'model' && now - state.updatedAt < settings.judgeIntervalMs
         const wantsRescore = pendingRescore.has(session.id)
+        // Ask only when the turn actually produced new activity since the last
+        // successful evaluation; an idle turn reuses its last estimate.
+        const activity = activitySignature(state)
+        const activityChanged = lastJudgeActivity.get(session.id) !== activity
+        // A young turn gets a denser second opinion so early progress moves;
+        // once it is long the configured interval keeps the extra calls cheap.
+        const adaptiveGap = adaptiveJudgeGap(
+          state.startedAt > 0 ? now - state.startedAt : 0,
+          settings.judgeIntervalMs,
+        )
+        // A session that keeps failing backs off on its own; the rest of the
+        // sessions keep their normal cadence.
+        const cooldown = Math.max(adaptiveGap, judgeBackoffMs(judgeFailures.get(session.id) ?? 0))
         if (!inFlight.has(session.id)
           && (wantsRescore
-            || (!modelFresh && now - (lastCallAt.get(session.id) ?? 0) >= settings.judgeIntervalMs))) {
+            || (activityChanged && !modelFresh && now - (lastCallAt.get(session.id) ?? 0) >= cooldown))) {
           inFlight.add(session.id)
           lastCallAt.set(session.id, now)
           try {
             await judge(session, state)
+            lastJudgeActivity.set(session.id, activity)
           } catch {
-            failures += 1
-            lastFailureAt = Date.now()
+            judgeFailures.set(session.id, (judgeFailures.get(session.id) ?? 0) + 1)
           } finally {
             inFlight.delete(session.id)
           }
@@ -493,6 +511,9 @@ export async function apply(ctx, config) {
         lastSeenAt.delete(id)
       }
       for (const id of judgements.keys()) if (!liveIds.has(id)) judgements.delete(id)
+      for (const id of simpleTurns.keys()) if (!liveIds.has(id)) simpleTurns.delete(id)
+      for (const id of judgeFailures.keys()) if (!liveIds.has(id)) judgeFailures.delete(id)
+      for (const id of lastJudgeActivity.keys()) if (!liveIds.has(id)) lastJudgeActivity.delete(id)
       // A subagent's session leaves the live store when it finishes, but the
       // node panel should still show what it recorded; keep those rails and
       // drop the oldest non-live ones only when the cache grows too large.
@@ -550,7 +571,9 @@ export async function apply(ctx, config) {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
         })
-        res.end(JSON.stringify({ ok: true, value: { sessions, rails: railValues, style: settings.style, version: VERSION } }))
+        const simpleValues = {}
+        for (const [id, value] of simpleTurns) simpleValues[id] = value
+        res.end(JSON.stringify({ ok: true, value: { sessions, rails: railValues, simple: simpleValues, style: settings.style, version: VERSION } }))
       },
     }), 'dsh-task-progress: judgements route')
 

@@ -27,25 +27,27 @@ Two illustrations of a fictional task (no real conversation content).
 | In a completed reply's footer (`conversation.chat.assistant-actions`) | After the model's reply is final, a gray progress glyph after the context action and before the branch action; only on the latest completed turn |
 | Right Sidebar (`sidebar.right.pane.tab`) | Clicking that glyph opens a **Nodes** card page: every node of the task in time order, with durations |
 
-It appears only while a session runs and lingers briefly after it ends; history and idle sessions show nothing. The large percentage is always **this turn's** 0–100% and never accumulates across turns.
+It appears only while a session runs and lingers briefly after it ends; history and idle sessions show nothing. A turn that ends early (aborted by the user, timed out, or failed) keeps its last percentage and is labelled **Ended early** instead of jumping to 100%; the finished node panel carries the same label. The large percentage is always **this turn's** 0–100% and never accumulates across turns.
 
 ### Nodes for the current turn
 
 Nodes belong to the current turn only and do not record earlier turns:
 
-- Whenever model self-report or the side-channel evaluator names a new "current node", the previous node counts as finished and leaves a **filled node** at the percentage where it was last seen.
+- Whenever model self-report or the side-channel evaluator names a new "current node", the previous node counts as finished and leaves a **filled node** at the percentage where it was last seen. A rephrased report for the same work updates the open node instead of adding a duplicate; numbered nodes ("milestone 1 / 2") stay separate. The Host only asks the evaluator again after new turn activity (a tool call or assistant output); an idle turn reuses its last estimate, and a steady percentage with a related milestone only updates the open node.
 - The current node is an **outlined node** at the bar's current percentage.
 - The running node carries a slow pulse ripple (disabled by the system's reduced-motion preference).
 - Hovering any node opens a detail card: which node, finished / in progress, its **final percentage**, label and phase; finished nodes show the completion time and how long that segment took (from appearing to being replaced), the current node shows elapsed time and the *next step*.
 - Nodes are Tab-focusable and show the same detail on focus.
-- At most **100** nodes are kept per turn; older ones fade off the rail.
-- Nodes are numbered from **0**: the first finished node is "Node 0", with the current node next. Node 0 is always 0%: it covers the time before any work was recorded, when only the task description was known.
-- Node numbers come from the Host's stable `seq`: they keep counting after the 100-node trim instead of restarting at 0, and a crowded rail groups nodes into counted nodes whose hover card lists the members.
+- Up to **500** nodes are kept per turn; the strip folds nodes by its real pixel width — close nodes share one counted node on a short strip and return to their own positions when it grows.
+- A normally completed turn closes its last node at **100%** only when the gap is at most **25 points** (or the rail has just node 0); the correction is recorded. A larger gap keeps the real final percentage instead of fabricating a jump, and the Sidebar header shows an **Done** badge. Early-ended turns keep their last percentage.
+- A counted cluster's hover card shows each member's label in **bold primary text** between its number and percentage.
+- Nodes are numbered from **0**: the first finished node is "Node 0", with the current node next. Node 0 is always 0%: it covers the time before any work was recorded, when only the task description was known (on a normally completed turn it closes at 100% if it is the only node). Recorded percentages never drop: an estimate below the previous node is clamped to it, and older rails are repaired with a correction record on the next observation.
+- Node numbers come from the Host's stable `seq`: they keep counting after the retained window (500 nodes) instead of restarting at 0; a counted node's hover card lists its members.
 - Subagent sessions record a rail too: the Host samples every 4 s and keeps finished sessions' rails (bounded to 400), so opening a finished subagent still shows its nodes.
-- Coincident nodes are nudged apart so every one stays hoverable.
+- Close nodes fold into a counted node on a short strip and unfold as the strip grows, so none is pushed outside the rail.
 - Completed nodes stay on the rail at the percentage recorded when they closed — never spread evenly by node count. When the newest node's percentage does not rise above the previous one (≤), the Host attaches the turn's node list to its next side-channel evaluation and asks the model for the share of the current plan already completed (an anchor); the completed nodes are then rescaled onto it proportionally. Without an anchor the rail falls back to the local monotonic hold, so nodes never invert. Positions stay clamped to the bar and the current fill. The correction costs no extra request: it rides on the existing evaluator call, and only the request that detected a drop carries the node list.
 
-The rail is maintained in the host's evaluator memory (it observes the effective node every 15 seconds), so nodes survive a page reload and reset on the next turn. When a turn ends, the last node is closed at `turn/end` and stays visible briefly.
+The rail is maintained in the host's evaluator memory (it observes the effective node every 4 seconds), so nodes survive a page reload and reset on the next turn. When a turn ends, the last node is closed at `turn/end` and stays visible briefly.
 
 ### Node list
 
@@ -85,7 +87,7 @@ The plugin icon (the one shown under Settings → Plugins) is `icon.svg`; the **
 The evaluator is always **the session's own model**, through two channels:
 
 1. **In-session tool `report_progress`** (preferred): `percent`, `phase` (plan / execute / verify / deliver), `milestone`, optional `next`, `eta_min`, `revised`. The tool description pins a scale: 0 not started, 25 plan settled, 50 half the work done, 75 verifying, 100 delivered and verified.
-2. **Side-channel evaluator** (fallback): models often ignore such "telemetry" tools, so while a turn is open and the last self-report is stale, the host sends one short request on the session's current model route. The input is a compressed digest of **this turn only** (user request, todos, last 8 tool calls, last assistant output, minutes elapsed), capped at ~900 tokens; the output is forced to a single JSON line. Results live in memory and the page reads them every 2 seconds from a read-only route.
+2. **Side-channel evaluator** (fallback): models often ignore such "telemetry" tools, so while a turn is open and the last self-report is stale, the host sends one short request on the session's current model route. The input is a compressed digest of **this turn only** (user request, plan, todos, last 8 tool calls, per-tool counts, the last 6 tool results including failures, last assistant output, minutes elapsed), capped at ~1.1k tokens; the output is forced to a single JSON line. The cadence adapts to turn age: about 60 s for the first three minutes, then `judgeIntervalMs` (default 180 s); the evaluator is only asked again after new turn activity. Results live in memory and the page reads them every 2 seconds from a read-only route.
 
 Merge priority: **fresh model self-report (within 3 minutes) > side-channel evaluation > todo ratio > nothing**. When none exists the bar shows "evaluating" and elapsed time instead of inventing a number. The node rail uses the same priority to pick the node on display.
 
@@ -177,7 +179,7 @@ dsh-task-progress/
 ## Cost and limits
 
 - Tool schema is about 150–200 tokens per request (`minStep` can raise it).
-- Each side-channel evaluation: ~600–900 input tokens, output capped at 1.2k (usually a few dozen), at most once per 2 minutes per running session; skipped entirely while a model self-report is fresh.
+- Each side-channel evaluation: ~700–1100 input tokens, output capped at 1.2k (usually a few dozen); the cadence adapts to turn age (about 60 s for the first three minutes, then `judgeIntervalMs`, default 180 s) and only runs after new turn activity, and it is skipped entirely while a model self-report is fresh. Consecutive failures back off per session (from 60 s, doubling, capped at 15 minutes) and never pause other sessions.
 - The percentage is the model's judgement, not a measurement, and may be optimistic; the scale, `revised` and the side-channel check only mitigate that. The evaluator sees this turn's digest only, not the code.
 
 ## Releases

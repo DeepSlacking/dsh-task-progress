@@ -8,7 +8,7 @@ import {
   normalizeReport,
   progressSchema,
 } from '../lib/progress.js'
-import { buildDigest, buildJudgeInput, JUDGE_SYSTEM, parseJudgement } from '../lib/judge.js'
+import { activitySignature, adaptiveJudgeGap, buildDigest, buildJudgeInput, judgeBackoffMs, JUDGE_SYSTEM, parseJudgement } from '../lib/judge.js'
 
 /** One turn/start event. */
 function turnStart(turn, time) {
@@ -95,14 +95,42 @@ test('the todo list is the fallback while no report exists', () => {
   assert.equal(state.source, 'todo')
 })
 
-test('interrupted turns still close the bar', () => {
-  const state = fold([
-    turnStart(1, 1_000),
-    userMessage('长任务', 1_100),
-    { type: 'turn/end', time: 5_000, data: { turn: 1, reason: { kind: 'aborted' } } },
+test('an aborted turn keeps its last percentage and is marked early', () => {
+  const task = [turnStart(1, 1_000), userMessage('长任务', 1_100)]
+  const early = fold([
+    ...task,
+    report(1, 1_500, { percent: 42, phase: 'execute', milestone: '改一半' }),
+    { type: 'turn/end', time: 5_000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
   ])
-  assert.equal(state.done, true)
-  assert.equal(state.percent, 100)
+  assert.equal(early.done, true)
+  assert.equal(early.endedEarly, true)
+  assert.equal(early.percent, 42, 'the estimate is kept instead of jumping to 100')
+  assert.equal(early.source, 'model')
+  const completed = fold([
+    ...task,
+    report(1, 1_500, { percent: 42, phase: 'execute', milestone: '改一半' }),
+    { type: 'turn/end', time: 5_000, data: { turn: 1, reason: { kind: 'completed' } } },
+  ])
+  assert.equal(completed.endedEarly, false)
+  assert.equal(completed.percent, 100)
+})
+
+test('judge cadence adapts to turn age and backs off per session', () => {
+  assert.equal(adaptiveJudgeGap(10_000, 180_000), 60_000)
+  assert.equal(adaptiveJudgeGap(240_000, 180_000), 180_000)
+  assert.equal(adaptiveJudgeGap(700_000, 180_000), 180_000)
+  assert.equal(adaptiveJudgeGap(240_000, 120_000), 120_000)
+  assert.equal(adaptiveJudgeGap(10_000, 20_000), 20_000, 'the configured interval is a floor for the gap')
+  assert.equal(activitySignature({ turn: 2, updatedAt: 10, tools: 1, step: 3, taskChars: 5, replyChars: 7 }), '2:10:1:3:5:7')
+  assert.notEqual(
+    activitySignature({ turn: 2, updatedAt: 10, tools: 1, step: 3 }),
+    activitySignature({ turn: 2, updatedAt: 11, tools: 1, step: 3 }),
+    'a new event changes the activity signature',
+  )
+  assert.equal(judgeBackoffMs(0), 0)
+  assert.equal(judgeBackoffMs(1), 60_000)
+  assert.equal(judgeBackoffMs(2), 120_000)
+  assert.equal(judgeBackoffMs(10), 900_000, 'the backoff is capped')
 })
 
 test('an old cache still parses and folds', () => {
@@ -142,6 +170,26 @@ test('digest describes only the requested turn in a continued session', () => {
   assert.equal(digest.lastAssistant, '新任务的回答')
   assert.equal(digest.minutes, 0)
   assert.deepEqual(digest.tools, ['report_progress({"percent":20,"phase":"plan","milestone":"已定位问题","next":"改三处逻辑"})'])
+})
+
+test('digest includes the turn plan, tool counts and recent tool results', () => {
+  const events = [
+    turnStart(1, 1_000),
+    userMessage('改插件', 1_100),
+    assistant('先看代码再改', 1, 1, 1_200),
+    { type: 'tool/call', time: 1_300, data: { turn: 1, name: 'bash', callId: 'c1', arguments: '{"command":"npm test"}' } },
+    { type: 'tool/result', time: 1_400, data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'all tests passed\nexit 0' }], isError: false } } },
+    { type: 'tool/call', time: 1_500, data: { turn: 1, name: 'edit', callId: 'c2', arguments: '{}' } },
+    { type: 'tool/result', time: 1_600, data: { message: { toolCallId: 'c2', content: [{ type: 'text', text: 'file not found' }], isError: true } } },
+    assistant('改完了', 1, 2, 1_700),
+  ]
+  const digest = buildDigest(events, 1)
+  assert.equal(digest.plan, '先看代码再改')
+  assert.equal(digest.lastAssistant, '改完了')
+  assert.deepEqual(digest.toolCounts, { bash: 1, edit: 1 })
+  assert.equal(digest.results.length, 2)
+  assert.match(digest.results[0], /^bash: all tests passed/)
+  assert.match(digest.results[1], /^edit ERROR: file not found/)
 })
 
 test('digest never borrows an answer from the previous turn', () => {

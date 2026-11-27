@@ -57,6 +57,231 @@ window.__ModuleLoader__.load({
       return Number.isFinite(value) ? value : fallback
     }
 
+    /** Whether a viewport-level card can be attached to the real document. */
+    function canFloatTip() {
+      try {
+        return typeof document !== 'undefined' && document !== null
+          && document.body !== null && document.body !== undefined
+          && typeof document.createElement === 'function'
+      } catch {
+        return false
+      }
+    }
+
+    let floatingTip = null
+
+    /** Whether a computed color has no visible body (transparent). */
+    function transparentColor(color) {
+      const value = String(color ?? '').replace(/\s+/gu, '').toLowerCase()
+      return value === '' || value === 'transparent' || value === 'rgba(0,0,0,0)'
+    }
+
+    /** Relative luminance (0 dark .. 1 light) of an rgb()/rgba()/hex color. */
+    function luminanceOf(color) {
+      const value = String(color ?? '')
+      const rgb = /rgba?\(([^)]+)\)/u.exec(value)
+      if (rgb !== null) {
+        const parts = rgb[1].split(',').map(part => Number.parseFloat(part))
+        if (parts.length < 3 || parts.slice(0, 3).some(part => !Number.isFinite(part))) return 0.5
+        return (0.299 * parts[0] + 0.587 * parts[1] + 0.114 * parts[2]) / 255
+      }
+      const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/iu.exec(value.trim())
+      if (hex === null) return 0.5
+      return (0.299 * Number.parseInt(hex[1], 16) + 0.587 * Number.parseInt(hex[2], 16) + 0.114 * Number.parseInt(hex[3], 16)) / 255
+    }
+
+    /**
+     * Resolve one theme value to a real computed color. The probe lives inside
+     * the anchor's parent, so theme variables scoped to a wrapper are found
+     * exactly where the real card sits.
+     */
+    function probeColor(host, declaration, property = 'color') {
+      const probe = document.createElement('div')
+      probe.setAttribute('aria-hidden', 'true')
+      const base = 'position:fixed;left:-10000px;top:0;width:0;height:0;padding:0;margin:0;visibility:hidden;pointer-events:none;'
+      probe.style.cssText = base + (property === 'background'
+        ? `background:${declaration};`
+        : property === 'border'
+          ? `border:1px solid ${declaration};`
+          : `color:${declaration};`)
+      host.appendChild(probe)
+      const computed = getComputedStyle(probe)
+      const value = property === 'background'
+        ? computed.backgroundColor
+        : property === 'border' ? computed.borderTopColor : computed.color
+      probe.remove()
+      return String(value ?? '')
+    }
+
+    /**
+     * Resolve the card palette from the theme around an anchor: the same
+     * surface, label, border, success and bar colors the in-tree card uses,
+     * so the floating copy keeps the theme's glass texture. A luminance check
+     * covers themes that do not expose surface tokens.
+     */
+    function themeColorsFor(anchor) {
+      const fallback = {
+        surface: 'rgba(255,255,255,.98)',
+        text: '#1f2329',
+        tertiary: 'rgba(31,35,41,.55)',
+        secondary: 'rgba(31,35,41,.72)',
+        border: 'rgba(0,0,0,.10)',
+        success: '#16a34a',
+        bar: '#2f6df6',
+        fontFamily: '',
+        letterSpacing: 'normal',
+      }
+      try {
+        if (typeof getComputedStyle !== 'function') return fallback
+        const host = anchor !== null && anchor !== undefined && anchor.parentElement !== null && anchor.parentElement !== undefined
+          ? anchor.parentElement
+          : document.body
+        if (host === null || host === undefined || typeof host.appendChild !== 'function') return fallback
+        // 0.8.x preferred the overlay/popover surface and border-l1; keep that
+        // order when the theme actually provides a readable surface, and fall
+        // back to the layer tokens only when the overlay would swallow the text.
+        const overlay = probeColor(host, 'var(--dsw-alias-bg-overlay,transparent)', 'background')
+        const layer2 = probeColor(host, 'var(--dsw-alias-bg-layer-2,transparent)', 'background')
+        const layer1 = probeColor(host, 'var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,transparent))', 'background')
+        const text = probeColor(host, 'var(--dsw-alias-label-primary,#1f2329)')
+        const tertiary = probeColor(host, 'var(--dsw-alias-label-tertiary,#86909c)')
+        const secondary = probeColor(host, 'var(--dsw-alias-label-secondary,#4e5969)')
+        const borderL1 = probeColor(host, 'var(--dsw-alias-border-l1,transparent)', 'border')
+        const borderL2 = probeColor(host, 'var(--dsw-alias-border-l2,transparent)', 'border')
+        const success = probeColor(host, 'var(--dsw-alias-state-success-primary,#16a34a)')
+        const bar = probeColor(host, 'var(--dtp-bar-color,var(--dsw-alias-state-business-primary,#2f6df6))')
+        const anchorStyle = typeof getComputedStyle === 'function' && anchor !== null && anchor !== undefined
+          ? getComputedStyle(anchor) : null
+        const fontFamily = anchorStyle !== null && typeof anchorStyle.fontFamily === 'string' ? anchorStyle.fontFamily : ''
+        const letterSpacing = anchorStyle !== null && typeof anchorStyle.letterSpacing === 'string' && anchorStyle.letterSpacing !== ''
+          ? anchorStyle.letterSpacing : 'normal'
+        const textValue = transparentColor(text) ? fallback.text : text
+        const darkTheme = luminanceOf(textValue) > 0.55
+        const pick = (value, fallbackValue) => transparentColor(value) ? fallbackValue : value
+        const textLuminance = luminanceOf(textValue)
+        const readableSurface = value => !transparentColor(value)
+          && Math.abs(luminanceOf(value) - textLuminance) >= 0.18
+        const surface = [overlay, layer2, layer1].find(readableSurface)
+        const border = !transparentColor(borderL1)
+          ? borderL1
+          : (!transparentColor(borderL2) ? borderL2 : (darkTheme ? 'rgba(255,255,255,.16)' : fallback.border))
+        return {
+          surface: surface ?? (darkTheme ? 'rgba(20,27,44,.97)' : fallback.surface),
+          text: textValue,
+          tertiary: pick(tertiary, darkTheme ? 'rgba(255,255,255,.62)' : fallback.tertiary),
+          secondary: pick(secondary, darkTheme ? 'rgba(255,255,255,.75)' : fallback.secondary),
+          border,
+          success: pick(success, fallback.success),
+          bar: pick(bar, fallback.bar),
+          fontFamily,
+          letterSpacing,
+        }
+      } catch {
+        return fallback
+      }
+    }
+
+    /**
+     * Show one node card above an anchor, outside every themed container but
+     * with the same glass surface, typography and spacing as the in-tree card.
+     * Colors are resolved from the active theme on every show.
+     */
+    function showFloatingTip(model, rect, anchor) {
+      try {
+        if (!canFloatTip() || rect === null || rect === undefined) return
+        if (floatingTip === null) {
+          floatingTip = document.createElement('div')
+          floatingTip.setAttribute('role', 'tooltip')
+          floatingTip.style.cssText = [
+            'position:fixed', 'z-index:2147483000', 'pointer-events:none',
+            'display:none', 'flex-direction:column', 'gap:3px',
+            'width:max-content', 'max-width:280px', 'padding:8px 10px',
+            'border-radius:10px', 'font-size:12px', 'line-height:1.5',
+            'text-align:left', 'white-space:normal',
+            'backdrop-filter:blur(10px) saturate(1.05)',
+          ].join(';')
+          document.body.appendChild(floatingTip)
+        }
+        const colors = themeColorsFor(anchor)
+        floatingTip.style.background = colors.surface
+        floatingTip.style.color = colors.text
+        floatingTip.style.border = `0.5px solid ${colors.border}`
+        floatingTip.style.boxShadow = '0 8px 28px rgba(0,0,0,.18)'
+        // The in-tree card inherited the surrounding UI font; the viewport copy
+        // has to take it from the anchor explicitly, including the Settings preview.
+        if (colors.fontFamily !== '') floatingTip.style.fontFamily = colors.fontFamily
+        floatingTip.style.letterSpacing = colors.letterSpacing
+        floatingTip.style.display = 'flex'
+        floatingTip.textContent = ''
+        const head = document.createElement('div')
+        head.style.cssText = `display:flex;align-items:center;gap:6px;font-size:11px;color:${colors.tertiary};`
+        const title = document.createElement('span')
+        title.textContent = model.head
+        head.appendChild(title)
+        if (model.badge !== '') {
+          const badge = document.createElement('span')
+          const accent = model.badgeLive === true ? colors.bar : colors.success
+          badge.textContent = model.badge
+          badge.style.cssText = `flex:none;padding:0 5px;border-radius:999px;font-size:10px;line-height:16px;color:${accent};background:color-mix(in srgb, ${accent} 14%, transparent);`
+          head.appendChild(badge)
+        }
+        floatingTip.appendChild(head)
+        if (model.title !== '') {
+          const main = document.createElement('div')
+          main.textContent = model.title
+          main.style.cssText = 'font-size:13px;line-height:1.45;font-weight:600;overflow-wrap:anywhere;'
+          floatingTip.appendChild(main)
+        }
+        for (const line of model.lines) {
+          const row = document.createElement('div')
+          row.style.cssText = 'font-size:11px;line-height:1.45;overflow-wrap:anywhere;'
+          if (Array.isArray(line.parts)) {
+            for (const part of line.parts) {
+              const segment = document.createElement('span')
+              segment.textContent = part.text
+              if (part.strong === true) {
+                segment.style.fontWeight = '600'
+                segment.style.color = colors.text
+              } else {
+                segment.style.color = part.tone === 'meta' ? colors.secondary : colors.tertiary
+              }
+              row.appendChild(segment)
+            }
+          } else {
+            const meta = line.tone === 'meta'
+            row.textContent = line.text
+            row.style.color = meta ? colors.secondary : colors.tertiary
+            if (meta) row.style.fontVariantNumeric = 'tabular-nums'
+          }
+          floatingTip.appendChild(row)
+        }
+        floatingTip.style.visibility = 'hidden'
+        floatingTip.style.left = '0px'
+        floatingTip.style.top = '0px'
+        const width = floatingTip.offsetWidth
+        const height = floatingTip.offsetHeight
+        const margin = 8
+        const viewportWidth = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? window.innerWidth : 1280
+        const viewportHeight = typeof window !== 'undefined' && Number(window.innerHeight) > 0 ? window.innerHeight : 800
+        let left = rect.left + rect.width / 2 - width / 2
+        let top = rect.top - height - margin
+        left = Math.max(margin, Math.min(viewportWidth - width - margin, left))
+        if (top < margin) top = rect.bottom + margin
+        if (top + height > viewportHeight - margin) top = Math.max(margin, viewportHeight - height - margin)
+        floatingTip.style.left = `${Math.round(left)}px`
+        floatingTip.style.top = `${Math.round(top)}px`
+        floatingTip.style.visibility = 'visible'
+      } catch {
+        // The in-tree card stays available when the viewport card cannot be built.
+      }
+    }
+
+
+    /** Hide the viewport-level node card. */
+    function hideFloatingTip() {
+      if (floatingTip !== null) floatingTip.style.display = 'none'
+    }
+
     const NS = 'task-progress'
     /** A task is "stale" after this long without a new checkpoint while running. */
     const STALE_MS = 90_000
@@ -84,6 +309,8 @@ window.__ModuleLoader__.load({
         'progress.next': '下一步：{x}',
         'progress.done': '任务已完成',
         'progress.evaluating': '评估中',
+        'progress.endedEarly': '提前结束',
+        'progress.endedEarlyDetail': '任务提前结束，进度停在当前节点',
         'progress.elapsed': '已进行 {t}',
         'progress.analyzing': '正在分析本轮进展',
         'progress.etaRange': '约 {a}–{b} 分钟',
@@ -172,6 +399,8 @@ window.__ModuleLoader__.load({
         'progress.next': 'Next: {x}',
         'progress.done': 'Task complete',
         'progress.evaluating': 'Evaluating',
+        'progress.endedEarly': 'Ended early',
+        'progress.endedEarlyDetail': 'The task ended early; progress stopped at the current node',
         'progress.elapsed': '{t} elapsed',
         'progress.analyzing': 'Reviewing this turn',
         'progress.etaRange': '~{a}–{b} min left',
@@ -324,7 +553,7 @@ window.__ModuleLoader__.load({
       'transform-origin:center;transition:transform .22s cubic-bezier(.2,.7,.3,1),box-shadow .22s ease;}',
       // Hover belongs to the rail itself: moving over a node must not resize the
       // bar underneath it.
-      '.dtp-track:hover{transform:scale(1.015,1.5);',
+      '.dtp-track:hover{transform:scaleY(1.5);',
       'box-shadow:0 0 0 2px rgba(255,255,255,.55),0 6px 20px -6px rgba(255,255,255,.9),',
       'inset 0 1px 0 rgba(255,255,255,.6),',
       '0 2px 12px -2px color-mix(in srgb,var(--dtp-bar-color,var(--dsw-alias-state-business-primary)) 40%,transparent);}',
@@ -372,8 +601,11 @@ window.__ModuleLoader__.load({
       '.dtp-node:hover .dtp-node-dot,.dtp-node:focus-visible .dtp-node-dot{transform:scale(1.35);}',
       '.dtp-tip{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);',
       'display:flex;flex-direction:column;gap:3px;width:max-content;max-width:280px;padding:8px 10px;',
-      'border-radius:10px;border:0.5px solid var(--dsw-alias-border-l1);',
-      'background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1,#fff));',
+      'border-radius:10px;border:0.5px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-l2,rgba(0,0,0,.10)));',
+      // Prefer the same surface token the other cards use; the overlay token is
+      // a tint that appearance themes may leave light while turning text white.
+      'background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-layer-2,#fff)));',
+      'backdrop-filter:blur(10px) saturate(1.05);',
       'box-shadow:0 8px 28px rgba(0,0,0,.18);color:var(--dsw-alias-label-primary);',
       'font-size:12px;line-height:1.5;pointer-events:none;z-index:20;text-align:left;white-space:normal;}',
       '.dtp-node[data-edge="start"] .dtp-tip{left:-4px;transform:none;}',
@@ -387,12 +619,15 @@ window.__ModuleLoader__.load({
       'color:var(--dtp-bar-color,var(--dsw-alias-state-business-primary));}',
       '.dtp-tip-main{font-size:13px;line-height:1.45;font-weight:600;overflow-wrap:anywhere;}',
       '.dtp-tip-sub{font-size:11px;line-height:1.45;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere;}',
+      '.dtp-tip-strong{font-weight:600;color:var(--dsw-alias-label-primary);}',
       '.dtp-tip-meta{font-size:11px;line-height:1.45;color:var(--dsw-alias-label-secondary);',
       'font-variant-numeric:tabular-nums;}',
       '.dtp-pct{flex:none;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;}',
       '.dtp-simple{display:flex;align-items:center;gap:6px;font-size:var(--dtp-font-size,12px);',
       'line-height:1.45;color:var(--dsw-alias-label-tertiary);}',
       '.dtp-simple-check{color:var(--dsw-alias-state-success-primary,#16a34a);font-weight:600;}',
+      '.dtp-dock[data-ended-early] .dtp-phase{color:var(--dsw-alias-state-warning-primary,#d97706);',
+      'border-color:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#d97706) 45%,var(--dsw-alias-border-l1));}',
       '.dtp-phase{flex:none;padding:0 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:999px;',
       'font-size:calc(var(--dtp-font-size,12px) - 1px);line-height:1.35;color:var(--dsw-alias-label-tertiary);}',
       '.dtp-text{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
@@ -543,7 +778,7 @@ window.__ModuleLoader__.load({
      * page is visible.
      */
     function createJudgementStore(url) {
-      let snapshot = { sessions: {}, rails: {}, style: null, version: '' }
+      let snapshot = { sessions: {}, rails: {}, simple: {}, style: null, version: '' }
       let timer = null
       let inFlight = false
       const listeners = new Set()
@@ -563,7 +798,8 @@ window.__ModuleLoader__.load({
           const rails = value.rails !== null && typeof value.rails === 'object' ? value.rails : {}
           const style = value.style !== null && typeof value.style === 'object' ? value.style : null
           const version = typeof value.version === 'string' ? value.version : ''
-          const next = { sessions, rails, style, version }
+          const simple = value.simple !== null && typeof value.simple === 'object' ? value.simple : {}
+          const next = { sessions, rails, simple, style, version }
           if (JSON.stringify(next) === JSON.stringify(snapshot)) return
           snapshot = next
           emit()
@@ -781,22 +1017,13 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Whether a turn reads as a simple question (mirror of the Host rule). */
-    function simpleTurnOf(progress, now, settings) {
-      if (progress === undefined || progress === null || progress.turn <= 0) return false
-      if (settings === null || settings === undefined || settings.mode === 'off') return false
-      if (progress.modelPercent >= 0) return false
-      if ((progress.tools ?? 0) > 0) return false
-      const chars = (progress.taskChars ?? 0) + (progress.replyChars ?? 0)
-      if (chars > (settings.chars ?? 1200)) return false
-      if (!(progress.startedAt > 0)) return false
-      const seconds = Number(settings.seconds ?? 30)
-      if (!(seconds > 0)) return false
-      const enteredAt = progress.done === true
-        ? (progress.updatedAt > 0 ? progress.updatedAt : now)
-        : now
-      const elapsed = enteredAt - progress.startedAt
-      return elapsed >= 0 && elapsed <= seconds * 1000
+    /** Whether the Host marked this turn as a simple question. */
+    function simpleOf(store, sessionId, progress) {
+      if (store === null || store === undefined || sessionId === undefined) return false
+      if (progress === null || progress === undefined || progress.turn <= 0) return false
+      const map = store.simple
+      const entry = map !== null && map !== undefined ? map[sessionId] : undefined
+      return entry !== null && entry !== undefined && entry.turn === progress.turn && entry.simple === true
     }
 
     /**
@@ -808,7 +1035,19 @@ window.__ModuleLoader__.load({
      */
     function mergeJudgement(progress, judgement, now) {
       if (progress === undefined || progress === null || progress.turn <= 0) return progress
-      if (progress.done === true) return progress
+      if (progress.done === true) {
+        if (progress.endedEarly !== true) return progress
+        if (judgement === undefined || judgement === null || judgement.turn !== progress.turn) return progress
+        const earlyAt = typeof judgement.at === 'number' ? judgement.at : 0
+        if (earlyAt < progress.startedAt || !(judgement.percent >= 0)) return progress
+        return {
+          ...progress,
+          percent: judgement.percent,
+          phase: judgement.phase || progress.phase,
+          milestone: judgement.milestone || progress.milestone,
+          next: judgement.next || progress.next,
+        }
+      }
       // The working model's own checkpoint is the best signal while it is fresh.
       if (progress.source === 'model' && now - progress.updatedAt < MODEL_FRESH_MS) return progress
       if (judgement === undefined || judgement === null || judgement.turn !== progress.turn) return progress
@@ -843,9 +1082,11 @@ window.__ModuleLoader__.load({
         // hidden and becomes visible later, so a hook added below a `return`
         // would change the hook count between renders and crash the slot.
         const local = useStyle()
-        const simpleSettings = useSimple()
         const [hovered, setHovered] = React.useState(null)
         const [listOpen, setListOpen] = React.useState(false)
+        // The rail folds by pixel distance, so it has to know its real length.
+        const [barWidth, setBarWidth] = React.useState(0)
+        const barRef = React.useRef(null)
         const entries = store !== null && store !== undefined && store.sessions !== null && store.sessions !== undefined
           ? store.sessions : {}
         const sessionId = props.session !== undefined && props.session !== null ? props.session.sessionId : undefined
@@ -861,10 +1102,28 @@ window.__ModuleLoader__.load({
         const active = running && progress !== undefined && progress !== null && progress.turn > 0 && progress.done !== true
         const visible = useLinger(active, LINGER_MS)
         const now = useNow(visible)
+        React.useEffect(() => {
+          if (!visible) return undefined
+          const node = barRef.current
+          if (node === null || node === undefined || typeof ResizeObserver !== 'function') return undefined
+          const apply = width => {
+            if (!Number.isFinite(width) || width <= 0) return
+            setBarWidth(previous => (Math.abs(previous - width) < 0.5 ? previous : width))
+          }
+          apply(node.clientWidth)
+          const observer = new ResizeObserver(entries => {
+            const entry = entries[0]
+            if (entry !== undefined) apply(entry.contentRect.width)
+          })
+          observer.observe(node)
+          return () => observer.disconnect()
+        }, [visible])
+        React.useEffect(() => () => hideFloatingTip(), [])
         if (!visible || progress === undefined || progress === null || progress.turn === 0) return null
         const done = progress.done === true
+        const endedEarly = done && progress.endedEarly === true
         const known = progress.percent >= 0
-        const simple = simpleTurnOf(progress, now, simpleSettings)
+        const simple = simpleOf(store, sessionId, progress)
         const elapsed = progress.startedAt > 0 ? now - progress.startedAt : 0
         // Until the model answers or calls a tool there is nothing to classify:
         // a slow first token must not flash the simple-task line (or a bar) and
@@ -877,7 +1136,7 @@ window.__ModuleLoader__.load({
           && elapsed >= EVALUATING_AFTER_MS
         // A simple Q&A gets one quiet line instead of a bar, but only once it is
         // answering (or the turn has ended).
-        const showSimple = !awaitingModel && simple && (done || elapsed >= EVALUATING_AFTER_MS)
+        const showSimple = !awaitingModel && simple && !endedEarly && (done || elapsed >= EVALUATING_AFTER_MS)
         if (awaitingModel || (!done && !known && !evaluating && !showSimple)) return null
         if (showSimple) {
           return h(
@@ -892,14 +1151,14 @@ window.__ModuleLoader__.load({
             ),
           )
         }
-        const percent = done ? 100 : known ? progress.percent : 0
+        const percent = endedEarly ? (known ? progress.percent : 0) : done ? 100 : known ? progress.percent : 0
         const stale = running && !done && known && progress.updatedAt > 0 && now - progress.updatedAt > STALE_MS
-        const phase = done ? tt(t, 'done') : known ? tt(t, `phase.${progress.phase}`) : tt(t, 'progress.evaluating')
+        const phase = endedEarly ? tt(t, 'progress.endedEarly') : done ? tt(t, 'done') : known ? tt(t, `phase.${progress.phase}`) : tt(t, 'progress.evaluating')
         const next = progress.next || ''
         const detailParts = []
         if (progress.milestone !== '') detailParts.push(progress.milestone)
         if (next !== '') detailParts.push(tt(t, 'progress.next', { x: next }))
-        const detail = evaluating ? tt(t, 'progress.analyzing') : detailParts.join(' · ')
+        const detail = endedEarly ? tt(t, 'progress.endedEarlyDetail') : evaluating ? tt(t, 'progress.analyzing') : detailParts.join(' · ')
         const etaRange = !done ? etaRangeOf(progress.etaMin) : null
         // Configured presentation rides CSS variables on the strip itself, so it
         // only overrides what the owner actually set; unset knobs keep the theme.
@@ -917,7 +1176,10 @@ window.__ModuleLoader__.load({
         if (tuned.explicitDoneCenter) styleVars['--dtp-node-done-center'] = tuned.nodeDoneCenter
         if (tuned.explicitLiveRing) styleVars['--dtp-node-live-ring'] = tuned.nodeLiveRing
         if (tuned.explicitLiveCenter) styleVars['--dtp-node-live-center'] = tuned.nodeLiveCenter
-        const fill = Math.max(2, evaluating ? 0 : Math.min(100, percent))
+        const fill = evaluating ? 0 : Math.min(100, Math.max(0, percent))
+        // No minimum width: the fill head must stay exactly under the current
+        // node, and a zero estimate must paint nothing.
+        const fillPercent = fill
         // The rail is per turn: a milestone the evaluator superseded is a
         // completed node; the milestone on screen now is the outlined head.
         const steps = sessionId !== undefined ? railStepsOf(store, sessionId, progress.turn) : []
@@ -983,78 +1245,112 @@ window.__ModuleLoader__.load({
           : undefined
         const listDone = closedEntries
         const listTotal = listDone.length + (listCurrent !== undefined ? 1 : 0)
-        // The Host keeps only the newest 100 nodes, but seq keeps counting: it
+        // The Host keeps a bounded rail (up to 500 nodes), but seq keeps counting: it
         // is the true number of nodes this turn has produced.
         const lastSeq = steps.length > 0 && Number.isFinite(Number(steps[steps.length - 1]?.seq))
           ? Number(steps[steps.length - 1].seq)
           : -1
         const railTotal = lastSeq >= 0 ? lastSeq + 1 : listTotal
-        // A rail can hold a hundred nodes after a long task. Spreading every
-        // dot by rank would throw them outside the bar, so nodes that share a
-        // narrow percent window are grouped: up to three stay individual,
-        // larger groups collapse into one counted node.
-        const bucketWidth = closed.length > 80 ? 2 : closed.length > 40 ? 1 : 0.5
-        const bucketKey = value => Math.round(Number(value || 0) / bucketWidth) * bucketWidth
-        const groups = new Map()
+        // The rail is laid out in pixels: the same node set folds or unfolds as
+        // the strip changes length. Nodes closer than a node diameter share one
+        // counted node; when the bar grows their true positions come back, and
+        // when it shrinks they fold again.
+        const barPx = barWidth > 1 ? barWidth : 900
+        const gapPx = Math.max(14, tuned.nodeSize + 8)
+        const clusters = []
+        const clusterOf = new Map()
         for (const entry of closed) {
-          const key = bucketKey(entry.position)
-          const group = groups.get(key)
-          if (group === undefined) groups.set(key, [entry])
-          else group.push(entry)
+          const x = (entry.position / 100) * barPx
+          const last = clusters.length > 0 ? clusters[clusters.length - 1] : undefined
+          if (last !== undefined && x - last.lastX < gapPx && x - last.firstX < gapPx * 3) {
+            last.entries.push(entry)
+            last.lastX = x
+            last.sum += entry.position
+            clusterOf.set(entry, last)
+          } else {
+            const created = { id: clusters.length, firstX: x, lastX: x, sum: entry.position, position: entry.position, entries: [entry] }
+            clusters.push(created)
+            clusterOf.set(entry, created)
+          }
         }
-        const groupOf = entry => groups.get(bucketKey(entry.position)) ?? [entry]
-        const currentKey = bucketKey(currentPercent)
-        const nodeOffset = entry => {
-          const group = groupOf(entry)
-          const rank = group.indexOf(entry)
-          let offset = (rank - (group.length - 1) / 2) * 16
-          if (showCurrent && bucketKey(entry.position) === currentKey) offset -= 16
-          // Never push a dot past the rounded rail's ends.
-          if (entry.position >= 97.5 && offset > 0) offset = 0
-          if (entry.position <= 2.5 && offset < 0) offset = 0
-          return offset
+        for (const cluster of clusters) {
+          cluster.position = cluster.sum / cluster.entries.length
         }
+        const groupOf = entry => clusterOf.get(entry) ?? { id: -1, entries: [entry], position: entry.position }
         const nodes = []
         const edge = position => (position < 16 ? 'start' : position > 84 ? 'end' : undefined)
+        const floating = canFloatTip()
         for (const entry of closed) {
           const group = groupOf(entry)
-          const cluster = group.length > 3
-          if (cluster && group[0] !== entry) continue
+          const cluster = group.entries.length > 1
+          if (cluster && group.entries[0] !== entry) continue
           const { step, index } = entry
-          const position = railPosition(entry.position)
+          const position = railPosition(cluster ? group.position : entry.position)
           const label = step.label || ''
           const took = durationText(t, step.durationMs)
           const finished = timeText(step.endedAt)
           const meta = [tt(t, `phase.${step.phase}`), tt(t, 'step.percent', { n: Math.round(step.percent) })]
           meta.push(tt(t, 'step.duration', { t: took }))
           if (finished !== '') meta.push(tt(t, 'step.finished', { t: finished }))
-          const key = cluster ? `cluster-${bucketKey(entry.position)}` : `step-${index}`
+          const key = cluster ? `cluster-${group.id}` : `step-${index}`
           const activeNode = hovered === key
-          const first = cluster ? stepNumber(group[0].step, group[0].index) : index
-          const last = cluster ? stepNumber(group[group.length - 1].step, group[group.length - 1].index) : index
+          const first = cluster ? stepNumber(group.entries[0].step, group.entries[0].index) : index
+          const last = cluster ? stepNumber(group.entries[group.entries.length - 1].step, group.entries[group.entries.length - 1].index) : index
+          const tipModel = cluster
+            ? {
+                head: tt(t, 'step.clusterHead', { a: first, b: last }),
+                badge: tt(t, 'step.clusterBadge', { n: group.entries.length }),
+                badgeLive: false,
+                title: '',
+                lines: [
+                  ...group.entries.slice(0, 5).map(member => ({
+                    parts: [
+                      { text: `${tt(t, 'step.index', { n: stepNumber(member.step, member.index) })}：`, tone: 'sub' },
+                      { text: member.step.label || '', strong: true },
+                      { text: ` · ${Math.round(member.step.percent)}%`, tone: 'sub' },
+                    ],
+                  })),
+                  ...(group.entries.length > 5 ? [{ text: tt(t, 'step.more', { n: group.entries.length - 5 }), tone: 'meta' }] : []),
+                ],
+              }
+            : {
+                head: tt(t, 'step.index', { n: stepNumber(step, index) }),
+                badge: tt(t, 'done'),
+                badgeLive: false,
+                title: label,
+                lines: [{ text: meta.join(' · '), tone: 'meta' }],
+              }
+          const hoverIn = event => {
+            setHovered(key)
+            const target = event !== null && event !== undefined ? event.currentTarget : null
+            if (target !== null && target !== undefined && typeof target.getBoundingClientRect === 'function') {
+              showFloatingTip(tipModel, target.getBoundingClientRect(), target)
+            }
+          }
+          const hoverOut = () => {
+            setHovered(value => (value === key ? null : value))
+            hideFloatingTip()
+          }
           nodes.push(h(
             'button',
             {
               key,
               type: 'button',
               className: cluster ? 'dtp-node dtp-node-cluster' : 'dtp-node',
-              style: {
-                left: `${position}%`,
-                transform: cluster || nodeOffset(entry) === 0 ? undefined : `translateX(${nodeOffset(entry)}px)`,
-              },
+              style: { left: `${position}%` },
               'data-edge': edge(position),
               'aria-label': cluster
-                ? tt(t, 'step.clusterAria', { a: first, b: last, n: group.length })
+                ? tt(t, 'step.clusterAria', { a: first, b: last, n: group.entries.length })
                 : tt(t, 'step.node', { n: stepNumber(step, index), x: label, t: took }),
               onMouseDown: event => event.preventDefault(),
-              onMouseEnter: () => setHovered(key),
-              onMouseLeave: () => setHovered(value => (value === key ? null : value)),
-              onFocus: () => setHovered(key),
-              onBlur: () => setHovered(value => (value === key ? null : value)),
+              onMouseEnter: hoverIn,
+              onMouseLeave: hoverOut,
+              onFocus: hoverIn,
+              onBlur: hoverOut,
             },
             h('span', { className: 'dtp-node-dot' }),
-            cluster ? h('span', { className: 'dtp-node-count', 'aria-hidden': 'true' }, String(group.length)) : null,
-            activeNode
+            cluster ? h('span', { className: 'dtp-node-count', 'aria-hidden': 'true' }, String(group.entries.length)) : null,
+            !floating && activeNode
               ? h(
                 'span',
                 { className: 'dtp-tip', role: 'tooltip' },
@@ -1064,18 +1360,20 @@ window.__ModuleLoader__.load({
                   h('span', null, cluster
                     ? tt(t, 'step.clusterHead', { a: first, b: last })
                     : tt(t, 'step.index', { n: stepNumber(step, index) })),
-                  h('span', { className: 'dtp-tip-badge' }, cluster ? tt(t, 'step.clusterBadge', { n: group.length }) : tt(t, 'done')),
+                  h('span', { className: 'dtp-tip-badge' }, cluster ? tt(t, 'step.clusterBadge', { n: group.entries.length }) : tt(t, 'done')),
                 ),
                 cluster
                   ? h(
                     React.Fragment,
                     null,
-                    ...group.slice(0, 5).map((member, memberIndex) => h(
+                    ...group.entries.slice(0, 5).map((member, memberIndex) => h(
                       'span',
                       { className: 'dtp-tip-sub', key: `member-${memberIndex}` },
-                      `${tt(t, 'step.index', { n: stepNumber(member.step, member.index) })}：${member.step.label || ''} · ${Math.round(member.step.percent)}%`,
+                      h('span', null, `${tt(t, 'step.index', { n: stepNumber(member.step, member.index) })}：`),
+                      h('span', { className: 'dtp-tip-strong' }, member.step.label || ''),
+                      h('span', null, ` · ${Math.round(member.step.percent)}%`),
                     )),
-                    group.length > 5 ? h('span', { className: 'dtp-tip-meta' }, tt(t, 'step.more', { n: group.length - 5 })) : null,
+                    group.entries.length > 5 ? h('span', { className: 'dtp-tip-meta' }, tt(t, 'step.more', { n: group.entries.length - 5 })) : null,
                   )
                   : h('span', { className: 'dtp-tip-main' }, label),
                 cluster ? null : h('span', { className: 'dtp-tip-meta' }, meta.join(' · ')),
@@ -1085,11 +1383,34 @@ window.__ModuleLoader__.load({
         }
         if (showCurrent) {
           const index = currentNumber
-          const position = railPosition(progress.percent)
+          const nodeWidth = tuned.nodeSize + 8
+          const inset = barWidth > 1 ? (nodeWidth / 2 / barWidth) * 100 : 0
+          const position = railPosition(Math.max(inset, Math.min(100 - inset, progress.percent)))
           const took = durationText(t, Math.max(0, now - currentSince))
           const key = 'current'
           const activeNode = hovered === key
           const meta = [tt(t, `phase.${progress.phase}`), tt(t, 'step.elapsed', { t: took })]
+          const tipModel = {
+            head: tt(t, 'step.index', { n: index }),
+            badge: tt(t, 'step.running'),
+            badgeLive: true,
+            title: currentLabel,
+            lines: [
+              ...(next !== '' ? [{ text: tt(t, 'progress.next', { x: next }), tone: 'sub' }] : []),
+              { text: meta.join(' · '), tone: 'meta' },
+            ],
+          }
+          const hoverIn = event => {
+            setHovered(key)
+            const target = event !== null && event !== undefined ? event.currentTarget : null
+            if (target !== null && target !== undefined && typeof target.getBoundingClientRect === 'function') {
+              showFloatingTip(tipModel, target.getBoundingClientRect(), target)
+            }
+          }
+          const hoverOut = () => {
+            setHovered(value => (value === key ? null : value))
+            hideFloatingTip()
+          }
           nodes.push(h(
             'button',
             {
@@ -1100,13 +1421,13 @@ window.__ModuleLoader__.load({
               'data-edge': edge(position),
               'aria-label': tt(t, 'step.node', { n: index, x: currentLabel, t: took }),
               onMouseDown: event => event.preventDefault(),
-              onMouseEnter: () => setHovered(key),
-              onMouseLeave: () => setHovered(value => (value === key ? null : value)),
-              onFocus: () => setHovered(key),
-              onBlur: () => setHovered(value => (value === key ? null : value)),
+              onMouseEnter: hoverIn,
+              onMouseLeave: hoverOut,
+              onFocus: hoverIn,
+              onBlur: hoverOut,
             },
             h('span', { className: 'dtp-node-dot' }),
-            activeNode
+            !floating && activeNode
               ? h(
                 'span',
                 { className: 'dtp-tip', role: 'tooltip' },
@@ -1134,6 +1455,7 @@ window.__ModuleLoader__.load({
               style: styleVars,
               'data-stale': stale ? '' : undefined,
               'data-evaluating': evaluating ? '' : undefined,
+              'data-ended-early': endedEarly ? '' : undefined,
             },
             // Row 1: the task's bar and its milestone rail.
             h(
@@ -1141,7 +1463,7 @@ window.__ModuleLoader__.load({
               { className: 'dtp-row' },
               h(
                 'div',
-                { className: 'dtp-bar' },
+                { className: 'dtp-bar', ref: barRef },
                 h(
                   'div',
                   {
@@ -1155,7 +1477,7 @@ window.__ModuleLoader__.load({
                   },
                   h('div', {
                     className: 'dtp-fill',
-                    style: { width: `${fill}%` },
+                    style: { width: `${fillPercent}%` },
                   }),
                   evaluating ? h('div', { className: 'dtp-scan' }) : null,
                 ),
@@ -1252,7 +1574,6 @@ window.__ModuleLoader__.load({
         // Hooks stay above every early return (the row mounts only for some
         // sessions), so the ring can reuse the same appearance overrides.
         const local = useStyle()
-        const simpleSettings = useSimple()
         const state = React.useSyncExternalStore(
           listener => sessions.list.subscribe(listener),
           () => sessions.list.getSnapshot(),
@@ -1278,7 +1599,7 @@ window.__ModuleLoader__.load({
         )
         if (progress === undefined || progress === null || progress.turn === 0) return null
         if (progress.done === true || !(progress.percent >= 0)) return null
-        if (simpleTurnOf(progress, Date.now(), simpleSettings)) return null
+        if (simpleOf(judgements, props.sessionId, progress)) return null
         const percent = progress.percent
         // The ring follows the same configured color as the composer bar.
         const tuned = resolveStyle(
@@ -1385,7 +1706,7 @@ window.__ModuleLoader__.load({
       'padding-block:7px;margin-block:-7px;}',
       '.dtp-set-preview-bar .dtp-set-track{flex:1 1 auto;width:100%;transform-origin:center;',
       'transition:transform .22s cubic-bezier(.2,.7,.3,1),box-shadow .22s ease;}',
-      '.dtp-set-preview-bar .dtp-set-track:hover{transform:scale(1.015,1.5);',
+      '.dtp-set-preview-bar .dtp-set-track:hover{transform:scaleY(1.5);',
       'box-shadow:0 0 0 2px rgba(255,255,255,.55),0 6px 20px -6px rgba(255,255,255,.9),',
       'inset 0 1px 0 rgba(255,255,255,.6),',
       '0 2px 12px -2px color-mix(in srgb,var(--dtp-bar-color,var(--dsw-alias-state-business-primary)) 40%,transparent);}',
@@ -1407,6 +1728,12 @@ window.__ModuleLoader__.load({
       '.dtp-panel-count{flex:none;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;}',
       '.dtp-panel-meta{display:flex;align-items:center;gap:10px;flex:none;}',
       '.dtp-panel-duration{color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;}',
+      '.dtp-panel-done{flex:none;padding:0 7px;border-radius:999px;font-size:.85em;line-height:1.6;',
+      'color:var(--dsw-alias-state-success-primary,#16a34a);',
+      'background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#16a34a) 14%,transparent);}',
+      '.dtp-panel-early{flex:none;padding:0 7px;border-radius:999px;font-size:.85em;line-height:1.6;',
+      'color:var(--dsw-alias-state-warning-primary,#d97706);',
+      'background:color-mix(in srgb,var(--dsw-alias-state-warning-primary,#d97706) 14%,transparent);}',
       '.dtp-cards{display:flex;flex-direction:column;gap:8px;}',
       '.dtp-card{display:flex;gap:9px;padding:9px 10px;border:0.5px solid var(--dsw-alias-border-l1);',
       'border-radius:10px;background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,#fff));cursor:pointer;}',
@@ -1462,6 +1789,7 @@ window.__ModuleLoader__.load({
       return function TaskProgressSettings(props) {
         const t = props.t
         const [hoveredPreview, setHoveredPreview] = React.useState(null)
+        React.useEffect(() => () => hideFloatingTip(), [])
         const local = useStyle()
         const judgements = useJudgements()
         const simple = useSimple()
@@ -1514,6 +1842,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dtp-set-control' }, control),
         )
         const previewDuration = seconds => tt(t, 'duration.minSec', { m: Math.floor(seconds / 60), s: seconds % 60 })
+        const floatingPreview = canFloatTip()
         const previewNode = (index, left, live) => {
           const key = `preview-${index}`
           const active = hoveredPreview === key
@@ -1522,6 +1851,24 @@ window.__ModuleLoader__.load({
           const meta = live
             ? `${tt(t, 'phase.execute')} · ${tt(t, 'step.elapsed', { t: elapsed })}`
             : `${tt(t, 'phase.execute')} · ${tt(t, 'step.duration', { t: elapsed })} · ${tt(t, 'step.finished', { t: '14:32' })}`
+          const tipModel = {
+            head: tt(t, 'step.index', { n: index }),
+            badge: tt(t, live ? 'step.running' : 'done'),
+            badgeLive: live,
+            title: label,
+            lines: [{ text: meta, tone: 'meta' }],
+          }
+          const hoverIn = event => {
+            setHoveredPreview(key)
+            const target = event !== null && event !== undefined ? event.currentTarget : null
+            if (target !== null && target !== undefined && typeof target.getBoundingClientRect === 'function') {
+              showFloatingTip(tipModel, target.getBoundingClientRect(), target)
+            }
+          }
+          const hoverOut = () => {
+            setHoveredPreview(value => (value === key ? null : value))
+            hideFloatingTip()
+          }
           return h(
             'button',
             {
@@ -1531,13 +1878,13 @@ window.__ModuleLoader__.load({
               style: { left },
               'aria-label': tt(t, 'step.node', { n: index, x: label, t: elapsed }),
               onMouseDown: event => event.preventDefault(),
-              onMouseEnter: () => setHoveredPreview(key),
-              onMouseLeave: () => setHoveredPreview(value => (value === key ? null : value)),
-              onFocus: () => setHoveredPreview(key),
-              onBlur: () => setHoveredPreview(value => (value === key ? null : value)),
+              onMouseEnter: hoverIn,
+              onMouseLeave: hoverOut,
+              onFocus: hoverIn,
+              onBlur: hoverOut,
             },
             h('span', { className: 'dtp-node-dot' }),
-            active
+            !floatingPreview && active
               ? h(
                 'span',
                 { className: 'dtp-tip', role: 'tooltip' },
@@ -1753,6 +2100,7 @@ window.__ModuleLoader__.load({
         const done = progress !== undefined && progress !== null && progress.done === true
           && rail !== null && rail !== undefined && progress.turn === rail.turn
         const doneAt = done ? (progress.updatedAt > 0 ? progress.updatedAt : Date.now()) : 0
+        const endedEarly = done && progress.endedEarly === true
         const railStartedAt = rail !== null && rail !== undefined && Number(rail.startedAt) > 0
           ? Number(rail.startedAt)
           : 0
@@ -1865,6 +2213,8 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dtp-panel-head' },
               h('span', { className: 'dtp-panel-title' }, tt(t, 'tab.heading')),
+              endedEarly ? h('span', { className: 'dtp-panel-early' }, tt(t, 'progress.endedEarly')) : null,
+              done && !endedEarly ? h('span', { className: 'dtp-panel-done' }, tt(t, 'done')) : null,
               h(
                 'div',
                 { className: 'dtp-panel-meta' },
@@ -1922,7 +2272,6 @@ window.__ModuleLoader__.load({
             ? sessions.list.getSnapshot()
             : undefined),
         )
-        const simpleSettings = useSimple()
         const [turn, setTurn] = React.useState(null)
         const anchor = React.useCallback(node => {
           if (node === null || node === undefined) return
@@ -1948,8 +2297,7 @@ window.__ModuleLoader__.load({
             : undefined,
           Date.now(),
         )
-        const simple = sessionId !== undefined && progress !== undefined && progress !== null
-          && simpleTurnOf(progress, Date.now(), simpleSettings)
+        const simple = simpleOf(judgements, sessionId, progress)
         const known = sessionId !== undefined && progress !== undefined && progress !== null
           && progress.done === true && turn !== null && String(turn) === String(progress.turn) && !simple
         return h(
