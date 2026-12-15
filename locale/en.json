@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Task progress",
-    "description": "Shows the running task's progress bar, this turn's nodes and the remaining-time range; hover a node for its percentage, duration and finish time. Node size and four node colors are configurable, crowded nodes group together, rescaling is recorded, and the Right Sidebar keeps the finished node history and total duration. Progress comes from the model's own reports, with a side-channel evaluator filling in when needed.",
+    "description": "An enhanced work-steps and progress view for the current DSH turn: the progress strip and semantic nodes, real DSH-event steps, todo-backed verified progress, four Nodes-sidebar views and off-by-default local diagnostics. DSH's standard work steps stay intact; this is not a cross-turn goal manager.",
     "detail": "docs/DETAIL.md"
   }
 }

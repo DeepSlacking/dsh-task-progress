@@ -22,6 +22,10 @@
 import { applyProgress, BLANK, isSimpleTurn, PHASES, progressSchema, shouldOfferProgressTool } from './lib/progress.js'
 import { activitySignature, adaptiveJudgeGap, buildDigest, buildJudgeInput, judgeBackoffMs, JUDGE_SYSTEM, parseJudgement } from './lib/judge.js'
 import { closeRail, observeRail, railNeedsRescale, rescaleRail } from './lib/steps.js'
+import { addUsage, estimateTokens, usageFromChunks } from './lib/telemetry.js'
+import { buildWorkSteps } from './lib/worksteps.js'
+import { buildEvidenceLedger } from './lib/evidence.js'
+import { createAgentToolRegistry } from './lib/agent-tools.js'
 import { readFileSync } from 'node:fs'
 
 export const name = 'dsh-task-progress'
@@ -35,8 +39,46 @@ const VERSION = (() => {
   }
 })()
 
+/** Read the current version's section from one changelog file. */
+function readChangelogSection(file) {
+  try {
+    const text = readFileSync(new URL(file, import.meta.url), 'utf8')
+    const marker = '## [' + VERSION + ']'
+    const start = text.indexOf(marker)
+    if (start < 0) return { section: '', previous: '' }
+    const next = text.indexOf('\n## [', start + marker.length)
+    const section = text.slice(start, next < 0 ? text.length : next).trim()
+    // The heading after this section is the version people upgrade from.
+    // Deriving it here keeps the Settings sentence from hard-coding a number.
+    const heading = next < 0 ? '' : text.slice(next + 1, text.indexOf('\n', next + 1))
+    const match = /^## \[([^\]]+)\]/u.exec(heading)
+    return { section, previous: match === null ? '' : match[1] }
+  } catch {
+    return { section: '', previous: '' }
+  }
+}
+
+/** The short, Settings-facing summary embedded in a release section. */
+function readChangelogSummary(section) {
+  const start = section.indexOf('<!-- summary:start -->')
+  const end = section.indexOf('<!-- summary:end -->', start)
+  if (start < 0 || end < 0) return ''
+  return section.slice(start + '<!-- summary:start -->'.length, end).trim()
+}
+
+// English is the release/fallback changelog. Chinese is served alongside it
+// and selected by the Client from the active DSH locale: zh → Chinese, every
+// other locale → English.
+const CHANGELOG_EN = readChangelogSection('./CHANGELOG.md')
+const CHANGELOG_ZH = readChangelogSection('./CHANGELOG.zh.md')
+const CURRENT_CHANGELOG = CHANGELOG_EN.section
+const CURRENT_CHANGELOG_ZH = CHANGELOG_ZH.section
+const CURRENT_CHANGELOG_SUMMARY = readChangelogSummary(CURRENT_CHANGELOG)
+const CURRENT_CHANGELOG_SUMMARY_ZH = readChangelogSummary(CURRENT_CHANGELOG_ZH)
+const PREVIOUS_VERSION = CHANGELOG_EN.previous || CHANGELOG_ZH.previous
+
 /** The projection is the state store; the tool writes into the log it folds. */
-export const inject = ['tools', 'sessionProjections']
+export const inject = ['tools', 'sessionProjections', 'agents']
 
 /** Route serving the evaluator's current estimates to the page. */
 const JUDGE_ROUTE = '/api/dsh-task-progress/judgements'
@@ -54,7 +96,7 @@ const RAIL_KEEP_MAX = 400
 const JUDGE_TIMEOUT_MS = 25_000
 
 /** Output cap of one evaluator call. */
-const JUDGE_MAX_TOKENS = 1_200
+const JUDGE_MAX_TOKENS = 200
 
 /** A model checkpoint younger than this outranks the evaluator, same as the page. */
 const MODEL_FRESH_MS = 180_000
@@ -160,6 +202,18 @@ function routeOf(events) {
   return undefined
 }
 
+/** Aggregate one turn's local diagnostics by stable Host node sequence. */
+function diagnosticValue(value) {
+  const nodes = {}
+  for (const event of value.events) {
+    if (event.nodeSeq === null || event.nodeSeq === undefined) continue
+    const key = String(event.nodeSeq)
+    if (nodes[key] === undefined) nodes[key] = { input: 0, output: 0, total: 0, estimated: false, calls: 0 }
+    nodes[key] = { ...addUsage(nodes[key], event.usage), calls: nodes[key].calls + 1 }
+  }
+  return { turn: value.turn, total: value.total, calls: value.nextId, budgetExhausted: value.budgetExhausted, events: value.events, nodes }
+}
+
 /**
  * Register the projection, the report tool, and the side-channel evaluator.
  * @param ctx - Host context carrying the projection, tool, session, and LLM services.
@@ -177,6 +231,9 @@ export async function apply(ctx, config) {
     judge: config?.judge !== false,
     // Minimum gap between two evaluator calls for one session.
     judgeIntervalMs: clampInt(config?.judgeIntervalMs, 30_000, 600_000, 180_000),
+    // Temporary local diagnostics budget for the current turn. Local evidence
+    // reducers continue after the side-channel model budget is exhausted.
+    tokenBudget: clampInt(config?.tokenBudget, 100, 1_000_000, 90_000),
     // Simple-question mode: a turn with no tool call, no report, and short
     // duration/text is not evaluated and gets no node rail. The client syncs
     // the Settings values here with a POST.
@@ -212,7 +269,7 @@ export async function apply(ctx, config) {
     // `view` returns the fold's own state, so an event that did not change it
     // republishes nothing; `summary` carries the value on every session row.
     wire: { viewSchema: progressSchema, view: state => state, summary: true },
-    stateVersion: 4,
+    stateVersion: 5,
   })
 
   if (settings.enableTool) {
@@ -242,27 +299,33 @@ export async function apply(ctx, config) {
       },
     }
 
-    // The tool is offered from `minStep` of every turn (default: the first
-    // step), so a long task that starts immediately is not blind for one step.
-    // The session is gated by its own turn instead of the global registry so a
-    // session that has not started a turn yet never sees a dead tool.
-    ctx.effect(
-      () => ctx.tools.register(tool, {
-        when: (context) => {
-          try {
-            return shouldOfferProgressTool(unit.stateOf(context.agent.session), settings.minStep)
-          } catch {
-            // A session the projection cannot read yet keeps the tool visible:
-            // a missing progress card is cheaper than a missing capability.
-            return true
-          }
-        },
-      }),
-      'dsh-task-progress: report tool',
-    )
+    // DSH 0.2.3-alpha.2 removed `ctx.tools.register(tool, { when })`. Include a
+    // per-Agent registry instead, and refresh the Agent's set as its turn state
+    // changes. The unscoped catalog still lists `report_progress`; each Agent
+    // sees it only from `minStep` (default: the first step) of an open turn.
+    const agentTools = createAgentToolRegistry()
+    ctx.effect(() => agentTools.register(tool), 'dsh-task-progress: report tool')
+    ctx.tools.include(agentTools)
+    const offerFor = agent => {
+      let offered
+      try {
+        offered = shouldOfferProgressTool(unit.stateOf(agent.session), settings.minStep)
+      } catch {
+        // A session the projection cannot read yet keeps the tool visible:
+        // a missing progress card is cheaper than a missing capability.
+        offered = true
+      }
+      agentTools.set(agent, offered ? [tool.name] : [])
+    }
+    const offerForSession = session => {
+      const agent = ctx.agents.get(session.id)
+      if (agent !== undefined) offerFor(agent)
+    }
+    ctx.on('agent/created', ({ agent }) => { offerFor(agent) })
+    ctx.on('session/event', session => { offerForSession(session) })
+    // Agents created before this plugin loaded do not receive agent/created.
+    for (const agent of ctx.agents.list()) offerFor(agent)
   }
-
-  if (!settings.judge) return
 
   // ── side-channel evaluator ──────────────────────────────────────────────
   // One estimate per session, keyed by the turn it describes. The map is
@@ -293,6 +356,10 @@ export async function apply(ctx, config) {
     return String(rail.turn) + ':' + rail.steps.length + ':' + String(last?.percent) + ':' + String(prev?.percent)
   }
   const judgeFailures = new Map()
+  const diagnostics = new Map()
+  const workSteps = new Map()
+  const evidenceLedgers = new Map()
+  const lastLocalTodoKey = new Map()
 
   ctx.inject(['sessions', 'llm'], (child) => {
     const sessions = child.sessions
@@ -310,79 +377,115 @@ export async function apply(ctx, config) {
       }))
     }
 
+    const diagnosticFor = (sessionId, turn) => {
+      let value = diagnostics.get(sessionId)
+      if (value === undefined || value.turn !== turn) {
+        value = { turn, nextId: 0, total: { input: 0, output: 0, total: 0, estimated: false }, events: [], budgetExhausted: false }
+        diagnostics.set(sessionId, value)
+      }
+      return value
+    }
+    const recordDiagnostic = (sessionId, turn, record) => {
+      const value = diagnosticFor(sessionId, turn)
+      value.nextId += 1
+      value.events.push({ id: value.nextId, at: Date.now(), nodeSeq: null, ...record })
+      // Prompts remain local but bounded; totals still include discarded events.
+      if (value.events.length > 250) value.events.shift()
+      value.total = addUsage(value.total, record.usage)
+    }
+    const attachDiagnostics = (sessionId, rail) => {
+      const value = diagnostics.get(sessionId)
+      const latest = rail !== null && rail !== undefined && Array.isArray(rail.steps) ? rail.steps[rail.steps.length - 1] : undefined
+      if (value === undefined || latest === null || latest === undefined) return
+      for (const event of value.events) if (event.nodeSeq === null) event.nodeSeq = latest.seq
+    }
+
     /** Ask the session's own model route for one estimate. */
     const judge = async (session, state) => {
       const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
       const digest = buildDigest(events, state.turn)
-      if (digest === null) return
+      if (digest === null) return false
       const route = routeOf(events)
-      if (route === undefined) return
-      // A pending rescale rides on the same call: only that request carries the
-      // node list, so the ordinary estimate keeps its size.
+      if (route === undefined) return false
       const rescore = pendingRescore.has(session.id)
       const nodes = rescore ? rescoreNodes(rails.get(session.id)) : undefined
       if (rescore) {
-        // Rate-limit attempts, not just successes: a malformed answer must not
-        // turn every sweep into another evaluator call.
         pendingRescore.delete(session.id)
         lastRescoreAt.set(session.id, Date.now())
       }
+      const prompt = buildJudgeInput(digest, nodes)
+      const diagnostic = diagnosticFor(session.id, state.turn)
+      const projected = estimateTokens(JUDGE_SYSTEM) + estimateTokens(prompt) + JUDGE_MAX_TOKENS
+      if (diagnostic.total.total + projected > settings.tokenBudget) {
+        diagnostic.budgetExhausted = true
+        return false
+      }
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), JUDGE_TIMEOUT_MS)
+      let text = ''
+      let recorded = false
+      const chunks = []
+      const record = (status, judgement, error) => {
+        recorded = true
+        recordDiagnostic(session.id, state.turn, {
+          system: JUDGE_SYSTEM, prompt, raw: text, judgement, status, error: error ?? '', rescore,
+          usage: usageFromChunks(chunks, JUDGE_SYSTEM, prompt, text),
+        })
+      }
       try {
         const call = await llm.prepareCall({
-          provider: route.provider,
-          model: route.model,
-          maxTokens: JUDGE_MAX_TOKENS,
+          provider: route.provider, model: route.model, maxTokens: JUDGE_MAX_TOKENS,
         }, controller.signal, (controls, info) => {
-          // Keep the evaluator cheap: use the route's lowest reasoning effort
-          // when it has one, so most of the budget goes to the JSON answer.
           const efforts = info !== null && typeof info === 'object' && info.reasoning !== undefined
             && Array.isArray(info.reasoning.efforts) ? info.reasoning.efforts : []
-          const effort = efforts.length > 0 && efforts[0] !== null && typeof efforts[0] === 'object'
-            ? efforts[0].id : undefined
+          const effort = efforts.length > 0 && efforts[0] !== null && typeof efforts[0] === 'object' ? efforts[0].id : undefined
           return typeof effort === 'string' && effort !== '' ? { ...controls, reasoningEffort: effort } : controls
         })
-        let text = ''
         const options = {
           ...call.config,
-          messages: [{ role: 'user', content: [{ type: 'text', text: buildJudgeInput(digest, nodes) }] }],
-          system: JUDGE_SYSTEM,
-          sessionId: session.id,
-          // Same shape DSH's own auxiliary calls use: the purpose keeps this
-          // out-of-band request distinguishable from a conversation request.
-          purpose: 'task-progress-judge',
-          signal: controller.signal,
+          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+          system: JUDGE_SYSTEM, sessionId: session.id, purpose: 'task-progress-judge', signal: controller.signal,
         }
         for await (const chunk of call.stream(options)) {
           if (chunk === null || typeof chunk !== 'object') continue
+          chunks.push(chunk)
           if (chunk.type === 'text-delta') text += chunk.text
           if (chunk.type === 'finish' && chunk.reason !== undefined
-            && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
-            throw new Error('judge request did not finish')
-          }
+            && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) throw new Error('judge request did not finish')
         }
         const judgement = parseJudgement(text)
-        if (judgement === null) return
+        if (judgement === null) {
+          record('invalid', null, 'judge response was unusable')
+          throw new Error('judge response was unusable')
+        }
         judgements.set(session.id, { turn: state.turn, ...judgement, at: Date.now() })
-        // The anchor maps the completed history onto the revised estimate. The
-        // open node is untouched, so the rail's last pair stops inverting.
-        if (nodes !== undefined && nodes.length > 0
-          && judgement.anchor !== null && judgement.anchor !== undefined) {
+        if (nodes !== undefined && nodes.length > 0 && judgement.anchor !== null && judgement.anchor !== undefined) {
           const rail = rails.get(session.id)
-          if (rail !== undefined && rail.turn === state.turn) {
-            rails.set(session.id, rescaleRail(rail, judgement.anchor))
-          }
+          if (rail !== undefined && rail.turn === state.turn) rails.set(session.id, rescaleRail(rail, judgement.anchor))
         }
         if (nodes !== undefined) lastRescoreKey.set(session.id, rescoreKey(rails.get(session.id)))
+        record('ok', judgement, '')
         judgeFailures.delete(session.id)
+        return true
+      } catch (error) {
+        if (!recorded) record('error', null, error instanceof Error ? error.message : String(error))
+        throw error
       } finally {
         clearTimeout(timer)
       }
     }
 
     /** The milestone the page is showing, from the same precedence rule it uses. */
-    const effectiveMilestone = (state, judgement, now) => {
+    const effectiveMilestone = (sessionId, state, judgement, now) => {
+      const evidence = evidenceLedgers.get(sessionId)
+      if (evidence !== undefined && evidence.turn === state.turn
+        && evidence.milestones.length > 0 && evidence.verifiedPercent !== null) {
+        return {
+          label: evidence.current?.title ?? state.milestone,
+          percent: evidence.verifiedPercent,
+          phase: evidence.verifiedPercent === 100 ? 'deliver' : (evidence.current !== null ? 'execute' : 'plan'),
+        }
+      }
       const freshModel = state.source === 'model' && now - state.updatedAt < MODEL_FRESH_MS
       const useJudge = !freshModel && judgement !== undefined && judgement !== null
         && judgement.turn === state.turn
@@ -395,7 +498,7 @@ export async function apply(ctx, config) {
 
     /** Fold the milestone the page is showing into the session's turn rail. */
     const observe = (sessionId, state, now) => {
-      const seen = effectiveMilestone(state, judgements.get(sessionId), now)
+      const seen = effectiveMilestone(sessionId, state, judgements.get(sessionId), now)
       rails.set(sessionId, observeRail(rails.get(sessionId), {
         turn: state.turn,
         label: seen.label,
@@ -404,6 +507,7 @@ export async function apply(ctx, config) {
         at: now,
         startedAt: state.startedAt,
       }))
+      attachDiagnostics(sessionId, rails.get(sessionId))
     }
 
     /** One pass over the live sessions. */
@@ -432,6 +536,10 @@ export async function apply(ctx, config) {
         // The client only consumes this flag: a single implementation of the
         // simple-task rule keeps both halves from drifting apart.
         simpleTurns.set(session.id, { turn: state.turn, simple: isSimpleTurn(state, Date.now(), settings.simple) })
+        // Raw steps come from committed DSH events, never from the evaluator.
+        const stepEvents = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+        workSteps.set(session.id, { turn: state.turn, steps: buildWorkSteps(stepEvents, state.turn) })
+        evidenceLedgers.set(session.id, buildEvidenceLedger(stepEvents, state.turn))
         if (state.done) {
           // Close the last node at the turn end and keep the rail: the completed
           // message footer and the right Sidebar read it after the turn is over.
@@ -454,6 +562,9 @@ export async function apply(ctx, config) {
           pendingRescore.delete(session.id)
           continue
         }
+        // Simple-task classification and its routes remain available when the
+        // optional side-channel judge is disabled; only evaluation/rails stop.
+        if (!settings.judge) continue
         // A fresh checkpoint from the working model is better than a second
         // opinion, and skipping here is what keeps the evaluator cheap. A
         // pending rescale bypasses both gates: it is a one-off correction.
@@ -472,14 +583,32 @@ export async function apply(ctx, config) {
         // A session that keeps failing backs off on its own; the rest of the
         // sessions keep their normal cadence.
         const cooldown = Math.max(adaptiveGap, judgeBackoffMs(judgeFailures.get(session.id) ?? 0))
-        if (!inFlight.has(session.id)
+        const evidence = evidenceLedgers.get(session.id)
+        const hasDeterministicEvidence = evidence !== undefined && evidence.turn === state.turn
+          && evidence.milestones.length > 0 && evidence.verifiedPercent !== null
+        const handledByEvidence = hasDeterministicEvidence
+        if (handledByEvidence) {
+          pendingRescore.delete(session.id)
+          lastJudgeActivity.set(session.id, activity)
+        }
+        const localTodoKey = String(state.turn) + ':' + String(state.updatedAt)
+        const handledByTodo = !handledByEvidence && !wantsRescore && activityChanged && state.source === 'todo'
+          && state.modelPercent < 0 && state.todoTotal > 0 && lastLocalTodoKey.get(session.id) !== localTodoKey
+        if (handledByTodo) {
+          // A known todo transition is deterministic evidence; no model call.
+          lastLocalTodoKey.set(session.id, localTodoKey)
+          lastJudgeActivity.set(session.id, activity)
+        }
+        const diagnostic = diagnostics.get(session.id)
+        const budgetBlocked = diagnostic !== undefined && diagnostic.turn === state.turn && diagnostic.budgetExhausted === true
+        if (!handledByEvidence && !handledByTodo && !budgetBlocked && !inFlight.has(session.id)
           && (wantsRescore
             || (activityChanged && !modelFresh && now - (lastCallAt.get(session.id) ?? 0) >= cooldown))) {
           inFlight.add(session.id)
           lastCallAt.set(session.id, now)
           try {
-            await judge(session, state)
-            lastJudgeActivity.set(session.id, activity)
+            const evaluated = await judge(session, state)
+            if (evaluated === true) lastJudgeActivity.set(session.id, activity)
           } catch {
             judgeFailures.set(session.id, (judgeFailures.get(session.id) ?? 0) + 1)
           } finally {
@@ -514,13 +643,14 @@ export async function apply(ctx, config) {
       for (const id of simpleTurns.keys()) if (!liveIds.has(id)) simpleTurns.delete(id)
       for (const id of judgeFailures.keys()) if (!liveIds.has(id)) judgeFailures.delete(id)
       for (const id of lastJudgeActivity.keys()) if (!liveIds.has(id)) lastJudgeActivity.delete(id)
+      for (const id of lastLocalTodoKey.keys()) if (!liveIds.has(id)) lastLocalTodoKey.delete(id)
       // A subagent's session leaves the live store when it finishes, but the
       // node panel should still show what it recorded; keep those rails and
       // drop the oldest non-live ones only when the cache grows too large.
       if (rails.size > RAIL_KEEP_MAX) {
         for (const id of rails.keys()) {
           if (rails.size <= RAIL_KEEP_MAX) break
-          if (!liveIds.has(id)) rails.delete(id)
+          if (!liveIds.has(id)) { rails.delete(id); diagnostics.delete(id); workSteps.delete(id); evidenceLedgers.delete(id) }
         }
       }
       for (const id of pendingRescore) if (!liveIds.has(id)) pendingRescore.delete(id)
@@ -535,18 +665,16 @@ export async function apply(ctx, config) {
   })
 
   // ── delivery ───────────────────────────────────────────────────────────
-  ctx.inject(['webServer', 'connection'], (child) => {
+  ctx.inject(['webServer'], (child) => {
     child.effect(() => child.webServer.register({
       kind: 'prefix',
       path: JUDGE_ROUTE,
-      handler: (req, res) => {
-        let rejected
-        try {
-          rejected = child.connection.requestRejection(req) !== undefined
-        } catch {
-          rejected = true
-        }
-        if (rejected) {
+      auth: 'required',
+      handler: (req, res, peer) => {
+        // This route returns in-memory diagnostics and milestone rails. The
+        // WebServer now authenticates by default; these plugin-owned admin
+        // routes also require the owner Peer, not merely a logged-in peer.
+        if (peer?.principal?.kind !== 'owner') {
           res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
           res.end('{"ok":false}')
           return
@@ -562,8 +690,9 @@ export async function apply(ctx, config) {
         // The rail is separate from the estimate: a turn can have a rail
         // before the evaluator produced its first estimate (a model report).
         const railValues = {}
+        const requestedSessions = new Set(url.searchParams.getAll('session'))
         for (const [id, rail] of rails) {
-          if (rail.steps.length > 0) {
+          if (requestedSessions.has(id) && rail.steps.length > 0) {
             railValues[id] = { turn: rail.turn, steps: rail.steps, startedAt: rail.startedAt ?? 0, closedAt: rail.closedAt ?? 0 }
           }
         }
@@ -573,21 +702,28 @@ export async function apply(ctx, config) {
         })
         const simpleValues = {}
         for (const [id, value] of simpleTurns) simpleValues[id] = value
-        res.end(JSON.stringify({ ok: true, value: { sessions, rails: railValues, simple: simpleValues, style: settings.style, version: VERSION } }))
+        const diagnosticValues = {}
+        for (const id of requestedSessions) {
+          if (diagnostics.has(id)) diagnosticValues[id] = diagnosticValue(diagnostics.get(id))
+        }
+        const workStepValues = {}
+        for (const id of requestedSessions) {
+          if (workSteps.has(id)) workStepValues[id] = workSteps.get(id)
+        }
+        const evidenceValues = {}
+        for (const id of requestedSessions) {
+          if (evidenceLedgers.has(id)) evidenceValues[id] = evidenceLedgers.get(id)
+        }
+        res.end(JSON.stringify({ ok: true, value: { sessions, rails: railValues, simple: simpleValues, diagnostics: diagnosticValues, workSteps: workStepValues, evidence: evidenceValues, style: settings.style, version: VERSION, changelog: CURRENT_CHANGELOG, changelogZh: CURRENT_CHANGELOG_ZH, changelogSummary: CURRENT_CHANGELOG_SUMMARY, changelogSummaryZh: CURRENT_CHANGELOG_SUMMARY_ZH, previousVersion: PREVIOUS_VERSION } }))
       },
     }), 'dsh-task-progress: judgements route')
 
     child.effect(() => child.webServer.register({
       kind: 'prefix',
       path: SETTINGS_ROUTE,
-      handler: (req, res) => {
-        let rejected
-        try {
-          rejected = child.connection.requestRejection(req) !== undefined
-        } catch {
-          rejected = true
-        }
-        if (rejected) {
+      auth: 'required',
+      handler: (req, res, peer) => {
+        if (peer?.principal?.kind !== 'owner') {
           res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
           res.end('{"ok":false}')
           return

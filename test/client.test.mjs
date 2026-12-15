@@ -3,10 +3,12 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 /** A tiny React stand-in: enough hooks to drive the dock's render branches. */
-function makeFakeReact() {
+function makeFakeReact(options = {}) {
   let hooks = []
   let cursor = 0
   let external = null
+  let pendingEffects = []
+  let latestJudgement = null
   const Fragment = Symbol('Fragment')
   const React = {
     Fragment,
@@ -26,14 +28,25 @@ function makeFakeReact() {
         },
       ]
     },
-    useEffect() {},
+    useEffect(create, deps) {
+      const index = cursor++
+      if (options.effects !== true) return
+      const previous = hooks[index]
+      const changed = previous === undefined || deps === undefined || previous.deps === undefined
+        || deps.length !== previous.deps.length || deps.some((value, i) => !Object.is(value, previous.deps[i]))
+      if (changed) pendingEffects.push({ index, create, deps, previous })
+    },
     useRef(initial) {
       const index = cursor++
       if (!(index in hooks)) hooks[index] = { current: initial }
       return hooks[index]
     },
-    useSyncExternalStore(_subscribe, getSnapshot) {
+    useSyncExternalStore(subscribe, getSnapshot) {
+      if (options.subscribe === true) React.useEffect(() => subscribe(() => {}), [subscribe])
       const snapshot = getSnapshot()
+      if (options.realJudgements === true && snapshot !== null && typeof snapshot === 'object' && 'sessions' in snapshot) {
+        latestJudgement = snapshot
+      }
       if (external !== null && snapshot !== null && typeof snapshot === 'object' && 'sessions' in snapshot) {
         return external
       }
@@ -49,10 +62,31 @@ function makeFakeReact() {
       hooks = []
       cursor = 0
       external = null
+      pendingEffects = []
+      latestJudgement = null
+    },
+    flushEffects() {
+      const pending = pendingEffects
+      pendingEffects = []
+      for (const item of pending) {
+        if (typeof item.previous?.cleanup === 'function') item.previous.cleanup()
+        const cleanup = item.create()
+        hooks[item.index] = { deps: item.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+    },
+    unmount() {
+      for (const hook of hooks) if (typeof hook?.cleanup === 'function') hook.cleanup()
+      pendingEffects = []
+    },
+    resetHooks() {
+      hooks = []
+      cursor = 0
+      pendingEffects = []
     },
     setExternal(store) {
       external = store
     },
+    judgementSnapshot() { return latestJudgement },
   }
 }
 
@@ -133,8 +167,12 @@ function fixture() {
  * @param store - the polled evaluator/rail store the dock should read.
  * @returns {{ render: () => object }}
  */
-async function loadDock(store, sessionState = { byId: {}, projectionsBySession: {} }, progressOverride) {
-  const fake = makeFakeReact()
+async function loadDock(store, sessionState = { byId: {}, projectionsBySession: {} }, progressOverride, options = {}) {
+  const fake = makeFakeReact(options)
+  const localeListeners = new Set()
+  let localeRevision = 0
+  let activeLocale = options.locale ?? 'zh'
+  const documentLanguage = activeLocale === 'zh' ? 'zh-CN' : activeLocale
   globalThis.window = {
     __ModuleLoader__: {
       load(spec) {
@@ -142,12 +180,12 @@ async function loadDock(store, sessionState = { byId: {}, projectionsBySession: 
       },
     },
     localStorage: {
-      getItem: () => null,
+      getItem: key => options.debug === true && key === 'dsh-task-progress.debug' ? '1' : null,
       setItem: () => {},
       removeItem: () => {},
     },
   }
-  globalThis.document = { documentElement: { lang: 'zh-CN' }, visibilityState: 'visible' }
+  globalThis.document = { documentElement: { lang: documentLanguage }, visibilityState: 'visible' }
   await import('../client.js')
   const plugin = globalThis.__dockPlugin
   assert.ok(plugin, 'client.js registered a module')
@@ -168,6 +206,11 @@ async function loadDock(store, sessionState = { byId: {}, projectionsBySession: 
     locale: {
       register: () => () => {},
       bind: () => (key, params) => key,
+      getLocale: () => ({ active: activeLocale, locales: [], revision: localeRevision }),
+      subscribe: listener => {
+        localeListeners.add(listener)
+        return () => { localeListeners.delete(listener) }
+      },
     },
     slots: {
       inject: (_name, fn) => fn(),
@@ -215,16 +258,21 @@ async function loadDock(store, sessionState = { byId: {}, projectionsBySession: 
   assert.equal(tabTypes[0].id, 'task-progress')
   assert.equal(tabTypes[0].kind, 'task-progress')
   fake.reset()
-  fake.setExternal(store)
+  if (options.realJudgements !== true) fake.setExternal(store)
   const { progress: fixtureProgress } = fixture()
-  const progress = progressOverride ?? fixtureProgress
+  const currentProgress = () => typeof progressOverride === 'function'
+    ? progressOverride()
+    : (progressOverride ?? fixtureProgress)
   return {
     render: () => {
       fake.beginRender()
       return Dock({
         t: undefined,
-        session: { sessionId: 'session-1', running: true },
-        useProjection: () => progress,
+        session: {
+          sessionId: typeof options.sessionId === 'function' ? options.sessionId() : (options.sessionId ?? 'session-1'),
+          running: true,
+        },
+        useProjection: () => currentProgress(),
       })
     },
     renderSettings: () => {
@@ -239,6 +287,19 @@ async function loadDock(store, sessionState = { byId: {}, projectionsBySession: 
       fake.beginRender()
       return SettingsIcon({ size: 16, active: true })
     },
+    flushEffects: fake.flushEffects,
+    unmount: fake.unmount,
+    resetHooks: fake.resetHooks,
+    judgementSnapshot: fake.judgementSnapshot,
+    setLocale(next) {
+      activeLocale = next
+      localeRevision += 1
+      if (globalThis.document !== undefined && globalThis.document.documentElement !== undefined) {
+        globalThis.document.documentElement.lang = next === 'zh' ? 'zh-CN' : next
+      }
+      for (const listener of [...localeListeners]) listener()
+    },
+    getLocale: () => activeLocale,
   }
 }
 
@@ -400,6 +461,8 @@ test('a completed node beyond the current fill waits at the fill head instead of
   // Both completed nodes stay on the rail; the one from the earlier, higher
   // estimate sits at the fill head instead of being dropped.
   assert.deepEqual(nodes.map(node => node.props.style.left), ['15%', '40%', '40%'])
+  assert.equal(nodes[1].props.style.transform, 'translateX(-14px)', 'history moves aside instead of hiding under the current node')
+  assert.equal(nodes[2].props.style.transform, undefined, 'the current node keeps its true position')
   assert.match(nodes[1].props['aria-label'], /节点 1/)
   assert.match(nodes[2].props['aria-label'], /节点 2/)
 })
@@ -535,7 +598,7 @@ test('one tool call disqualifies a simple-looking turn', async () => {
   assert.doesNotMatch(text, /简单任务/)
 })
 
-test('the Host simple flag only applies to its own turn', async () => {
+test('a stale Host simple flag does not override current tool activity', async () => {
   const { store } = fixture()
   const now = Date.now()
   store.simple = { 'session-1': { turn: 4, simple: true } }
@@ -550,7 +613,7 @@ test('the Host simple flag only applies to its own turn', async () => {
     done: false,
     startedAt: now - 20_000,
     updatedAt: 0,
-    tools: 0,
+    tools: 1,
     taskChars: 30,
     replyChars: 12,
   }
@@ -825,15 +888,25 @@ test('hovering a node shows its card in a viewport layer', async () => {
   try {
     const { render } = await loadDock(store)
     globalThis.document = { body, documentElement: { lang: 'zh-CN' }, visibilityState: 'visible', createElement: tag => makeEl(tag) }
+    const listeners = {}
+    globalThis.window.addEventListener = (name, callback) => { listeners[name] = callback }
+    globalThis.window.removeEventListener = name => { delete listeners[name] }
     const tree = render()
     const node = byClass(tree, 'dtp-node')[0]
-    node.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 }) } })
+    let rect = { left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 }
+    node.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => rect } })
     const card = body.children.find(child => child.attrs && child.attrs.role === 'tooltip')
     assert.ok(card, 'the viewport card is attached to the body')
     const text = JSON.stringify(card.children.map(child => child.textContent ?? ''))
     assert.match(text, /定位问题/, 'the card carries the node label')
+    assert.equal(card.style.left, '15px')
+    rect = { left: 300, top: 200, width: 10, height: 10, right: 310, bottom: 210 }
+    listeners.scroll()
+    assert.equal(card.style.left, '215px', 'scroll re-reads the live anchor position')
     node.props.onMouseLeave()
     assert.equal(card.style.display, 'none', 'leaving the node hides the card')
+    assert.equal(listeners.scroll, undefined, 'hiding releases the scroll listener')
+    assert.equal(listeners.resize, undefined, 'hiding releases the resize listener')
   } finally {
     globalThis.document = realDocument
     globalThis.window = realWindow
@@ -872,13 +945,17 @@ test('a zero-percent turn paints no fill', async () => {
   assert.equal(fill.props.style.width, '0%')
 })
 
-test('the fallback node card keeps the 0.8.2 tooltip surface', async () => {
+test('the dock and Settings preview restore the v0.8.0 card palette and texture', async () => {
   const { store } = fixture()
-  const { render } = await loadDock(store)
-  const css = textOf(render())
-  assert.ok(css.includes('background:var(--dsw-alias-bg-overlay'), 'the overlay surface token comes first again')
-  assert.ok(css.includes('border:0.5px solid var(--dsw-alias-border-l1'), 'the 0.8.2 border token is back')
-  assert.ok(css.includes('backdrop-filter:blur(10px) saturate(1.05)'), 'the glass blur is unchanged')
+  const { render, renderSettings } = await loadDock(store)
+  for (const tree of [render(), renderSettings()]) {
+    const css = textOf(tree)
+    assert.ok(css.includes('background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1,#fff));'), 'v0.8.0 overlay → layer-1 → white fallback')
+    assert.ok(css.includes('border:0.5px solid var(--dsw-alias-border-l1);'), 'v0.8.0 border-l1')
+    assert.ok(css.includes('box-shadow:0 8px 28px rgba(0,0,0,.18)'), 'v0.8.0 shadow')
+    assert.ok(!css.includes('blur(10px)'), 'no backdrop blur')
+    assert.ok(!css.includes('saturate(1.05)'), 'no extra saturation')
+  }
 })
 
 test('the expanded list can show more than a hundred nodes', async () => {
@@ -958,4 +1035,566 @@ test('the stale hint dims only the text, never the bar or its nodes', async () =
   const css = textOf(render())
   assert.ok(css.includes('.dtp-dock[data-stale] .dtp-meta{opacity:.72}'))
   assert.ok(!css.includes('.dtp-dock[data-stale]{opacity:.72}'))
+})
+
+test('an early-ended model checkpoint is not overwritten by an older judgement', async () => {
+  const { progress, store } = fixture()
+  const now = Date.now()
+  store.sessions['session-1'] = {
+    turn: 4, percent: 30, phase: 'plan', milestone: '旧评估', next: '旧下一步', at: now - 30_000,
+  }
+  let current = {
+    ...progress, modelPercent: 60, percent: 60, source: 'model', done: false, endedEarly: false,
+    startedAt: now - 60_000, updatedAt: now - 10_000,
+  }
+  const realWindow = globalThis.window
+  const realDocument = globalThis.document
+  let dispose = () => {}
+  try {
+    const loaded = await loadDock(store, undefined, () => current, { effects: true })
+    dispose = loaded.unmount
+    loaded.render()
+    loaded.flushEffects()
+    current = { ...current, done: true, endedEarly: true, updatedAt: now }
+    const tree = loaded.render()
+    assert.match(textOf(tree), /60%/)
+    assert.doesNotMatch(textOf(tree), /30%/)
+    assert.match(textOf(tree), /提前结束/)
+    loaded.flushEffects()
+  } finally {
+    dispose()
+    globalThis.window = realWindow
+    globalThis.document = realDocument
+  }
+})
+
+test('ResizeObserver installs when the bar first appears and refolds at its real width', async () => {
+  const { progress, store } = fixture()
+  const now = Date.now()
+  let current = {
+    ...progress, percent: -1, source: 'none', milestone: '', next: '', replyChars: 0, tools: 0,
+    startedAt: now - 1_000, updatedAt: now - 1_000,
+  }
+  store.rails['session-1'] = {
+    turn: 4, startedAt: now - 100_000,
+    steps: [
+      { label: 'a', percent: 20, phase: 'execute', at: now - 90_000, endedAt: now - 80_000, durationMs: 1_000, seq: 0 },
+      { label: 'b', percent: 30, phase: 'execute', at: now - 80_000, endedAt: now - 70_000, durationMs: 1_000, seq: 1 },
+    ],
+  }
+  const observers = []
+  const previousObserver = globalThis.ResizeObserver
+  const realWindow = globalThis.window
+  const realDocument = globalThis.document
+  let dispose = () => {}
+  globalThis.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; this.disconnected = false; observers.push(this) }
+    observe(node) { this.node = node }
+    disconnect() { this.disconnected = true }
+  }
+  try {
+    const loaded = await loadDock(store, undefined, () => current, { effects: true })
+    dispose = loaded.unmount
+    assert.equal(loaded.render(), null, 'the awaiting-model frame has no bar')
+    loaded.flushEffects()
+    assert.equal(observers.length, 0, 'no observer without a bar')
+    current = { ...current, modelPercent: 50, percent: 50, source: 'model', milestone: '当前节点' }
+    let tree = loaded.render()
+    const bar = byClass(tree, 'dtp-bar')[0]
+    assert.ok(bar, 'the first known frame renders the bar')
+    bar.props.ref.current = { clientWidth: 100 }
+    loaded.flushEffects()
+    assert.equal(observers.length, 1, 'the late bar is observed')
+    assert.equal(observers[0].node, bar.props.ref.current)
+    tree = loaded.render()
+    assert.equal(byClass(tree, 'dtp-node-cluster').length, 1, '100px folds the two nodes')
+    observers[0].callback([{ contentRect: { width: 1000 } }])
+    tree = loaded.render()
+    assert.equal(byClass(tree, 'dtp-node-cluster').length, 0, '1000px unfolds them')
+    assert.equal(byClass(tree, 'dtp-node').length, 3)
+    loaded.unmount()
+    assert.equal(observers[0].disconnected, true)
+  } finally {
+    dispose()
+    globalThis.window = realWindow
+    globalThis.document = realDocument
+    if (previousObserver === undefined) delete globalThis.ResizeObserver
+    else globalThis.ResizeObserver = previousObserver
+  }
+})
+
+test('a missing Host simple flag falls back to the local thresholds', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  store.simple = {}
+  const progress = {
+    ...fixture().progress, turn: 5, percent: -1, source: 'none', modelPercent: -1,
+    milestone: '', next: '', done: false, startedAt: now - 20_000, updatedAt: 0,
+    tools: 0, taskChars: 30, replyChars: 12,
+  }
+  const { render } = await loadDock(store, { byId: {}, projectionsBySession: {} }, progress)
+  assert.match(textOf(render()), /简单任务/)
+  assert.equal(byClass(render(), 'dtp-track').length, 0)
+})
+
+test('an explicit Host simple=false overrides the local fallback', async () => {
+  const { store } = fixture()
+  const now = Date.now()
+  store.simple = { 'session-1': { turn: 5, simple: false } }
+  const progress = {
+    ...fixture().progress, turn: 5, percent: -1, source: 'none', modelPercent: -1,
+    milestone: '', next: '', done: false, startedAt: now - 20_000, updatedAt: 0,
+    tools: 0, taskChars: 30, replyChars: 12,
+  }
+  const { render } = await loadDock(store, { byId: {}, projectionsBySession: {} }, progress)
+  assert.doesNotMatch(textOf(render()), /简单任务/)
+})
+
+test('an early-ended rail keeps historical nodes at or behind the real fill', async () => {
+  const { progress, store } = fixture()
+  const now = Date.now()
+  store.rails['session-1'].steps = [
+    { label: '旧高值', percent: 60, phase: 'execute', at: now - 50_000, endedAt: now - 40_000, durationMs: 10_000, seq: 0 },
+    { label: '最后估计', percent: 42, phase: 'execute', at: now - 40_000, endedAt: 0, durationMs: 0, seq: 1 },
+  ]
+  let current = { ...progress, modelPercent: 60, percent: 60, source: 'model', done: false, startedAt: now - 60_000, updatedAt: now - 10_000 }
+  const realWindow = globalThis.window
+  const realDocument = globalThis.document
+  let dispose = () => {}
+  try {
+    const loaded = await loadDock(store, undefined, () => current, { effects: true })
+    dispose = loaded.unmount
+    loaded.render()
+    loaded.flushEffects()
+    current = { ...current, percent: 42, done: true, endedEarly: true, updatedAt: now }
+    const tree = loaded.render()
+    assert.equal(byClass(tree, 'dtp-fill')[0].props.style.width, '42%')
+    assert.deepEqual(byClass(tree, 'dtp-node').map(node => node.props.style.left), ['42%'])
+    loaded.flushEffects()
+  } finally {
+    dispose()
+    globalThis.window = realWindow
+    globalThis.document = realDocument
+  }
+})
+
+test('current nodes and fill agree at both zero and one hundred percent', async () => {
+  const { progress, store } = fixture()
+  const zero = await loadDock(store, undefined, { ...progress, percent: 0, milestone: '起点' })
+  let tree = zero.render()
+  assert.equal(byClass(tree, 'dtp-node-current')[0].props.style.left, '0%')
+  assert.equal(byClass(tree, 'dtp-fill')[0].props.style.width, '0%')
+  const hundred = await loadDock(store, undefined, { ...progress, percent: 100, milestone: '终点' })
+  tree = hundred.render()
+  assert.equal(byClass(tree, 'dtp-node-current')[0].props.style.left, '100%')
+  assert.equal(byClass(tree, 'dtp-fill')[0].props.style.width, '100%')
+})
+
+test('judgement polling requests only the subscribed session rails', async () => {
+  const { progress, store } = fixture()
+  const urls = []
+  const timers = []
+  const previousFetch = globalThis.fetch
+  const previousSetInterval = globalThis.setInterval
+  const previousClearInterval = globalThis.clearInterval
+  const realWindow = globalThis.window
+  const realDocument = globalThis.document
+  let dispose = () => {}
+  globalThis.fetch = async url => {
+    urls.push(String(url))
+    return { ok: true, json: async () => ({ ok: true, value: { sessions: {}, rails: {}, simple: {}, style: null, version: '' } }) }
+  }
+  globalThis.setInterval = (callback, ms) => {
+    const timer = { callback, ms, cleared: false }
+    timers.push(timer)
+    return timer
+  }
+  globalThis.clearInterval = timer => { timer.cleared = true }
+  try {
+    const loaded = await loadDock(store, undefined, progress, { effects: true, subscribe: true })
+    dispose = loaded.unmount
+    loaded.render()
+    loaded.flushEffects()
+    await new Promise(resolve => setImmediate(resolve))
+    const judgeUrls = urls.filter(url => url.includes('/api/dsh-task-progress/judgements'))
+    assert.ok(judgeUrls.length > 0)
+    assert.ok(judgeUrls[0].includes('session=session-1'), judgeUrls[0])
+    assert.ok(!judgeUrls[0].includes('session=other'))
+    loaded.unmount()
+    assert.equal(timers.find(timer => timer.ms === 2000)?.cleared, true)
+  } finally {
+    dispose()
+    globalThis.fetch = previousFetch
+    globalThis.setInterval = previousSetInterval
+    globalThis.clearInterval = previousClearInterval
+    globalThis.window = realWindow
+    globalThis.document = realDocument
+  }
+})
+
+test('the Settings floating live card includes the next step', async () => {
+  const { store } = fixture()
+  const makeEl = tag => ({
+    tag, style: {}, attrs: {}, children: [], textContent: '', offsetWidth: 180, offsetHeight: 60,
+    setAttribute(name, value) { this.attrs[name] = value },
+    appendChild(child) { this.children.push(child); return child },
+  })
+  const body = makeEl('body')
+  const realDocument = globalThis.document
+  const realWindow = globalThis.window
+  try {
+    const { renderSettings } = await loadDock(store)
+    globalThis.document = { body, documentElement: { lang: 'zh-CN' }, visibilityState: 'visible', createElement: tag => makeEl(tag) }
+    globalThis.window.addEventListener = () => {}
+    globalThis.window.removeEventListener = () => {}
+    const tree = renderSettings()
+    const target = { getBoundingClientRect: () => ({ left: 100, top: 100, width: 10, height: 10, right: 110, bottom: 110 }) }
+    byClass(tree, 'dtp-node')[1].props.onMouseEnter({ currentTarget: target })
+    const card = body.children.find(child => child.attrs?.role === 'tooltip')
+    const text = JSON.stringify(card.children.map(child => child.textContent ?? ''))
+    assert.match(text, /下一步：检查节点详情卡/)
+    assert.equal(card.style.background, '#fff', 'preview floating card uses the v0.8.0 fallback surface')
+    assert.equal(card.style.backdropFilter, 'none', 'preview floating card has no backdrop blur')
+    byClass(tree, 'dtp-node')[1].props.onMouseLeave()
+  } finally {
+    globalThis.document = realDocument
+    globalThis.window = realWindow
+  }
+})
+
+test('the sidebar exposes total and per-node tokens with expandable prompt and report details', async () => {
+  const { store } = fixture()
+  const usage = (input, output, estimated = false) => ({ input, output, total: input + output, estimated })
+  store.diagnostics = {
+    'session-1': {
+      turn: 4,
+      total: { input: 180, output: 70, total: 250, estimated: true },
+      calls: 2,
+      budgetExhausted: true,
+      nodes: {
+        '0': { ...usage(80, 30), calls: 1 },
+        '1': { ...usage(100, 40, true), calls: 1 },
+      },
+      events: [
+        { id: 1, nodeSeq: 0, status: 'ok', error: '', system: 'SYSTEM-0', prompt: '{"t":"修复插件"}', raw: '{"p":15}', judgement: { percent: 15, phase: 'plan' }, usage: usage(80, 30) },
+        { id: 2, nodeSeq: 1, status: 'ok', error: '', system: 'SYSTEM-1', prompt: '{"t":"验证插件"}', raw: '{"p":40}', judgement: { percent: 40, phase: 'execute' }, usage: usage(100, 40, true) },
+        { id: 3, nodeSeq: null, status: 'error', error: 'unassigned', system: 'SYSTEM-UNASSIGNED', prompt: '', raw: '', judgement: null, usage: usage(0, 0, true) },
+      ],
+    },
+  }
+  const { renderPanel } = await loadDock(store, undefined, undefined, { debug: true })
+  let tree = renderPanel()
+  let text = textOf(tree)
+  assert.match(text, /Token 250（本地估算）/)
+  assert.match(text, /2 次评估/)
+  assert.match(text, /本地诊断/)
+  assert.match(text, /Token 预算已暂停旁路评估/)
+  assert.match(text, /Token 110（实测）/)
+  assert.match(text, /Token 140（本地估算）/)
+  byClass(tree, 'dtp-card')[0].props.onClick()
+  tree = renderPanel()
+  const first = textOf(byClass(tree, 'dtp-card')[0])
+  assert.match(first, /提交的 Prompt/)
+  assert.match(first, /SYSTEM-0/)
+  assert.match(first, /修复插件/)
+  assert.match(first, /原始报告/)
+  assert.match(first, /\{"p":15\}/)
+  assert.match(first, /解析后的进度详情/)
+  assert.match(first, /"percent": 15/)
+  assert.doesNotMatch(first, /SYSTEM-UNASSIGNED/)
+  const details = byClass(byClass(tree, 'dtp-card')[0], 'dtp-diag-event')[0]
+  let stopped = false
+  details.props.onClick({ stopPropagation() { stopped = true } })
+  assert.equal(stopped, true, 'opening a prompt does not toggle the whole card')
+  byClass(tree, 'dtp-card')[1].props.onClick()
+  tree = renderPanel()
+  assert.match(textOf(byClass(tree, 'dtp-card')[1]), /SYSTEM-1/, 'the live node can also expand diagnostics')
+})
+
+test('progress, enhanced steps and raw steps switch without losing original events', async () => {
+  const { store } = fixture()
+  const firstAt = store.rails['session-1'].steps[0].at
+  const secondAt = store.rails['session-1'].steps[1].at
+  store.workSteps = {
+    'session-1': {
+      turn: 4,
+      steps: [
+        { id: '4:0', type: 'tool/call', title: '读取代码', summary: '读取 steps.js', status: 'done', time: firstAt + 1_000, raw: { type: 'tool/call', data: { turn: 4, name: 'read' } } },
+        { id: '4:1', type: 'tool/call', title: '修改代码', summary: '修改 steps.js', status: 'done', time: secondAt + 1_000, raw: { type: 'tool/call', data: { turn: 4, name: 'edit' } } },
+      ],
+    },
+  }
+  const { renderPanel } = await loadDock(store, undefined, undefined, { debug: true })
+  let tree = renderPanel()
+  assert.equal(byClass(tree, 'dtp-card').length, 2)
+  const tabs = byClass(tree, 'dtp-panel-tab')
+  assert.deepEqual(tabs.map(tab => textOf(tab)), ['进度', '增强步骤', '证据', '原始步骤'])
+  tabs[3].props.onClick()
+  tree = renderPanel()
+  assert.equal(byClass(tree, 'dtp-card').length, 0, 'raw view replaces semantic cards')
+  assert.equal(byClass(tree, 'dtp-work-step').length, 2)
+  assert.match(textOf(tree), /原始事件直接来自 DSH 日志/)
+  assert.match(textOf(tree), /"name": "read"/)
+  byClass(tree, 'dtp-panel-tab')[1].props.onClick()
+  tree = renderPanel()
+  byClass(tree, 'dtp-card')[0].props.onClick()
+  tree = renderPanel()
+  const first = textOf(byClass(tree, 'dtp-card')[0])
+  assert.match(first, /关联 1 步/)
+  assert.match(first, /读取 steps.js/)
+  assert.doesNotMatch(first, /修改 steps.js/, 'the second node timeline stays separate')
+})
+
+test('a newer projection hides the previous turn rail until Host catches up', async () => {
+  const { progress, store } = fixture()
+  store.diagnostics = {
+    'session-1': { turn: 4, total: { input: 1, output: 1, total: 2, estimated: true }, calls: 1, events: [], nodes: {} },
+  }
+  store.workSteps = {
+    'session-1': { turn: 4, steps: [{ id: 'old', title: '旧轮次动作', summary: '', status: 'done', time: 1, raw: { type: 'old' } }] },
+  }
+  const sessionState = {
+    byId: {
+      'session-1': { projectionValues: { taskProgress: { ...progress, turn: 5, percent: 0, milestone: '新轮次' } } },
+    },
+    projectionsBySession: {},
+  }
+  const { renderPanel } = await loadDock(store, sessionState, undefined, { debug: true })
+  let tree = renderPanel()
+  assert.match(textOf(tree), /本轮还没有节点记录/)
+  assert.doesNotMatch(textOf(tree), /定位问题/)
+  assert.doesNotMatch(textOf(tree), /评估 Token 2/)
+  byClass(tree, 'dtp-panel-tab')[3].props.onClick()
+  tree = renderPanel()
+  assert.doesNotMatch(textOf(tree), /旧轮次动作/)
+  assert.match(textOf(tree), /本轮还没有节点记录/)
+  store.rails['session-1'] = {
+    turn: 5, startedAt: progress.startedAt,
+    steps: [{ label: '新轮次节点', percent: 0, phase: 'plan', at: Date.now(), endedAt: 0, durationMs: 0, seq: 0 }],
+  }
+  byClass(tree, 'dtp-panel-tab')[0].props.onClick()
+  tree = renderPanel()
+  assert.match(textOf(tree), /新轮次节点/)
+  assert.doesNotMatch(textOf(tree), /定位问题/)
+})
+
+test('verified evidence drives progress while the estimate and acceptance details stay visible', async () => {
+  const { progress, store } = fixture()
+  store.evidence = {
+    'session-1': {
+      turn: 4, verifiedPercent: 50, planVersion: 'plan-v1', confidence: 'verified',
+      current: { id: 'todo-verify', title: '验证修复' }, next: null,
+      milestones: [
+        { id: 'todo-implement', title: '实现修复', status: 'done', weight: 1, acceptance: '代码与状态测试完成', evidence: [{ id: 'e1', summary: '实现已提交', status: 'passed', at: Date.now() }] },
+        { id: 'todo-verify', title: '验证修复', status: 'in_progress', weight: 1, acceptance: '全套回归通过', evidence: [{ id: 'e2', summary: 'npm test 104/104', status: 'passed', at: Date.now() }] },
+      ],
+    },
+  }
+  const sessionState = {
+    byId: { 'session-1': { projectionValues: { taskProgress: progress } } },
+    projectionsBySession: {},
+  }
+  const { render } = await loadDock(store, sessionState, progress)
+  const { renderPanel } = await loadDock(store, sessionState, progress)
+  let tree = render()
+  assert.equal(textOf(byClass(tree, 'dtp-pct')[0]), '50%')
+  assert.match(textOf(tree), /预计 40%/)
+  tree = renderPanel()
+  assert.match(textOf(tree), /已验证 50%/)
+  assert.match(textOf(tree), /预计 40%/)
+  byClass(tree, 'dtp-panel-tab')[2].props.onClick()
+  tree = renderPanel()
+  const text = textOf(tree)
+  assert.match(text, /ID todo-implement/)
+  assert.match(text, /代码与状态测试完成/)
+  assert.ok(text.includes('npm test 104/104'))
+  assert.match(text, /计划 plan-v1/)
+  const completed = { ...progress, done: true, source: 'done', percent: 100 }
+  let current = progress
+  const realWindow = globalThis.window
+  const realDocument = globalThis.document
+  const completedDock = await loadDock(store, sessionState, () => current, { effects: true })
+  try {
+    completedDock.render()
+    completedDock.flushEffects()
+    current = completed
+    assert.equal(textOf(byClass(completedDock.render(), 'dtp-pct')[0]), '100%', 'normal completion stays 100 even with incomplete verified evidence')
+    completedDock.flushEffects()
+  } finally {
+    completedDock.unmount()
+    globalThis.window = realWindow
+    globalThis.document = realDocument
+  }
+})
+
+test('Settings enables local diagnostics and shows the current version changelog', async () => {
+  const { store } = fixture()
+  store.version = '0.10.2'
+  store.previousVersion = '0.8.2'
+  store.changelog = '## [0.10.2]\n\n### Fixed\n- DSH 0.3.0-rc.2 compatibility'
+  store.changelogZh = '## [0.10.2]\n\n### 修复\n- 适配 DSH 0.3.0-rc.2'
+  store.diagnostics = {
+    'session-1': { turn: 4, total: { input: 2, output: 2, total: 4, estimated: true }, calls: 1, events: [], nodes: {} },
+  }
+  store.workSteps = {
+    'session-1': { turn: 4, steps: [{ id: 'raw-tool', type: 'tool/call', title: '调用 bash', summary: 'npm test', status: 'done', time: Date.now(), raw: { type: 'tool/call', data: { turn: 4, name: 'bash' } } }] },
+  }
+  const { renderPanel, renderSettings, resetHooks } = await loadDock(store)
+  let settings = renderSettings()
+  assert.match(textOf(settings), /更新日志/)
+  assert.doesNotMatch(textOf(settings), /相比.*npm 已发布版本|新增功能与修复/)
+  assert.equal(byClass(settings, 'dtp-set-changelog').length, 0, 'the changelog starts collapsed')
+  let changelogToggle = byClass(settings, 'dtp-changelog-toggle')[0]
+  assert.equal(changelogToggle.props['aria-expanded'], false)
+  assert.match(textOf(changelogToggle), /展开更新日志/)
+  changelogToggle.props.onClick()
+  settings = renderSettings()
+  assert.equal(byClass(settings, 'dtp-set-changelog').length, 1)
+  assert.match(textOf(settings), /适配 DSH 0\.3\.0-rc\.2/)
+  assert.doesNotMatch(textOf(settings), /DSH 0\.3\.0-rc\.2 compatibility/)
+  changelogToggle = byClass(settings, 'dtp-changelog-toggle')[0]
+  assert.equal(changelogToggle.props['aria-expanded'], true)
+  assert.match(textOf(changelogToggle), /收起更新日志/)
+  changelogToggle.props.onClick()
+  settings = renderSettings()
+  assert.equal(byClass(settings, 'dtp-set-changelog').length, 0, 'the changelog can be collapsed again')
+  const debugSwitch = byClass(settings, 'dtp-debug-switch')[0]
+  resetHooks()
+  let panel = renderPanel()
+  assert.equal(byClass(panel, 'dtp-panel-tab').length, 3, 'raw tool events are hidden by default')
+  assert.equal(byClass(panel, 'dtp-diag').length, 0)
+  assert.doesNotMatch(textOf(panel), /评估 Token 4/)
+  if (typeof debugSwitch.props.onChange === 'function') debugSwitch.props.onChange(true)
+  else debugSwitch.props.onClick()
+  panel = renderPanel()
+  assert.equal(byClass(panel, 'dtp-panel-tab').length, 4)
+  assert.match(textOf(panel), /评估 Token 4/)
+  byClass(panel, 'dtp-panel-tab')[3].props.onClick()
+  panel = renderPanel()
+  assert.match(textOf(panel), /调用 bash/)
+  assert.match(textOf(panel), /"name": "bash"/)
+})
+
+test('the changelog follows the active DSH locale and uses English outside Chinese', async () => {
+  const { store } = fixture()
+  store.version = '0.10.2'
+  store.previousVersion = '0.8.2'
+  store.changelog = 'EN-CHANGELOG-CONTENT'
+  store.changelogZh = '中文更新日志内容'
+  const { renderSettings, setLocale } = await loadDock(store, undefined, undefined, { locale: 'zh' })
+  let settings = renderSettings()
+  byClass(settings, 'dtp-changelog-toggle')[0].props.onClick()
+  settings = renderSettings()
+  assert.match(textOf(settings), /中文更新日志内容/)
+  assert.doesNotMatch(textOf(settings), /EN-CHANGELOG-CONTENT/)
+
+  setLocale('en')
+  settings = renderSettings()
+  assert.match(textOf(settings), /EN-CHANGELOG-CONTENT/)
+  assert.doesNotMatch(textOf(settings), /中文更新日志内容/)
+
+  setLocale('ja')
+  settings = renderSettings()
+  assert.match(textOf(settings), /EN-CHANGELOG-CONTENT/, 'other languages use the English changelog')
+  assert.doesNotMatch(textOf(settings), /中文更新日志内容/)
+
+  setLocale('zh-CN')
+  settings = renderSettings()
+  assert.match(textOf(settings), /中文更新日志内容/, 'Chinese locale variants use the Chinese changelog')
+  assert.doesNotMatch(textOf(settings), /EN-CHANGELOG-CONTENT/)
+
+  store.changelogZh = ''
+  assert.match(textOf(renderSettings()), /EN-CHANGELOG-CONTENT/, 'a missing Chinese section falls back to English')
+})
+
+test('Settings shows the short Host changelog summary before the full release notes', async () => {
+  const { store } = fixture()
+  store.version = '0.10.2'
+  store.changelog = 'FULL-ENGLISH-CHANGELOG'
+  store.changelogZh = '完整中文更新日志'
+  store.changelogSummary = 'SHORT-ENGLISH-SUMMARY'
+  store.changelogSummaryZh = '精简中文更新总结'
+  const { renderSettings, setLocale } = await loadDock(store, undefined, undefined, { locale: 'zh' })
+  let settings = renderSettings()
+  byClass(settings, 'dtp-changelog-toggle')[0].props.onClick()
+  settings = renderSettings()
+  assert.match(textOf(settings), /精简中文更新总结/)
+  assert.doesNotMatch(textOf(settings), /完整中文更新日志|FULL-ENGLISH-CHANGELOG/)
+
+  setLocale('en')
+  settings = renderSettings()
+  assert.match(textOf(settings), /SHORT-ENGLISH-SUMMARY/)
+  assert.doesNotMatch(textOf(settings), /FULL-ENGLISH-CHANGELOG/)
+
+  setLocale('ja')
+  assert.match(textOf(renderSettings()), /SHORT-ENGLISH-SUMMARY/, 'other languages show the English summary')
+})
+
+test('a stale response cannot overwrite a newer session subscription', async () => {
+  const { progress, store } = fixture()
+  let watched = 'session-A'
+  const pending = []
+  const timers = []
+  const previousFetch = globalThis.fetch
+  const previousSetInterval = globalThis.setInterval
+  const previousClearInterval = globalThis.clearInterval
+  const realWindow = globalThis.window
+  const realDocument = globalThis.document
+  let dispose = () => {}
+  const responseFor = sessionId => ({
+    ok: true,
+    json: async () => ({
+      ok: true,
+      value: {
+        sessions: {}, simple: {}, style: null, version: '',
+        rails: { [sessionId]: { turn: 4, startedAt: 1, steps: [{ label: sessionId, percent: 10, phase: 'execute', at: 1, endedAt: 2, durationMs: 1, seq: 0 }] } },
+      },
+    }),
+  })
+  globalThis.fetch = url => {
+    const text = String(url)
+    if (!text.includes('/api/dsh-task-progress/judgements')) {
+      return Promise.resolve({ ok: true, json: async () => ({ ok: true, value: {} }) })
+    }
+    return new Promise(resolve => pending.push({ url: text, resolve: () => resolve(responseFor(text.includes('session-A') ? 'session-A' : 'session-B')) }))
+  }
+  globalThis.setInterval = (callback, ms) => {
+    const timer = { callback, ms, cleared: false }
+    timers.push(timer)
+    return timer
+  }
+  globalThis.clearInterval = timer => { timer.cleared = true }
+  const flush = async () => { for (let index = 0; index < 8; index += 1) await new Promise(resolve => setImmediate(resolve)) }
+  try {
+    const loaded = await loadDock(store, undefined, progress, {
+      effects: true, subscribe: true, realJudgements: true, sessionId: () => watched,
+    })
+    dispose = loaded.unmount
+    loaded.render()
+    loaded.flushEffects()
+    assert.equal(pending.length, 1)
+    assert.ok(pending[0].url.includes('session=session-A'))
+    watched = 'session-B'
+    loaded.render()
+    loaded.flushEffects()
+    pending[0].resolve()
+    await flush()
+    loaded.render()
+    assert.deepEqual(loaded.judgementSnapshot().rails, {}, 'old A response is discarded after switching to B')
+    const b = pending.find(item => item.url.includes('session=session-B'))
+    assert.ok(b, 'the newer B subscription polls after the stale response')
+    b.resolve()
+    await flush()
+    loaded.render()
+    assert.ok(loaded.judgementSnapshot().rails['session-B'])
+    assert.equal(loaded.judgementSnapshot().rails['session-A'], undefined)
+    loaded.unmount()
+  } finally {
+    dispose()
+    globalThis.fetch = previousFetch
+    globalThis.setInterval = previousSetInterval
+    globalThis.clearInterval = previousClearInterval
+    globalThis.window = realWindow
+    globalThis.document = realDocument
+  }
 })

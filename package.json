@@ -1,11 +1,11 @@
 {
   "name": "@deepslacker/dsh-task-progress",
-  "version": "0.9.0",
+  "version": "0.10.2",
   "publishConfig": {
     "access": "public"
   },
   "type": "module",
-  "description": "Task progress for DeepSeek Harness: a composer strip with a milestone node rail (percentages, clustering, node size and colors), a session-row ring, and a right-sidebar node history with durations and correction records.",
+  "description": "Current-turn enhanced work steps and progress for DeepSeek Harness: a progress strip and semantic nodes, real DSH-event steps, todo-backed evidence and verified progress, four Nodes-sidebar views, and off-by-default local diagnostics.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -13,7 +13,7 @@
     "./icon": "./icon.svg"
   },
   "scripts": {
-    "test": "node --test test/progress.test.mjs test/steps.test.mjs test/client.test.mjs",
+    "test": "node --test test/agent-tools.test.mjs test/host.test.mjs test/worksteps.test.mjs test/evidence.test.mjs test/progress.test.mjs test/steps.test.mjs test/client.test.mjs",
     "prepublishOnly": "npm test"
   },
   "files": [
@@ -27,6 +27,7 @@
     "README.md",
     "README.en.md",
     "CHANGELOG.md",
+    "CHANGELOG.zh.md",
     "LICENSE"
   ],
   "dsh": {
@@ -44,6 +45,9 @@
     }
   },
   "license": "MIT",
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
   "author": "DeepSlacking",
   "repository": {
     "type": "git",

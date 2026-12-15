@@ -69,6 +69,9 @@ window.__ModuleLoader__.load({
     }
 
     let floatingTip = null
+    let floatingTipAnchor = null
+    let floatingTipModel = null
+    let floatingTipListening = false
 
     /** Whether a computed color has no visible body (transparent). */
     function transparentColor(color) {
@@ -121,7 +124,7 @@ window.__ModuleLoader__.load({
      */
     function themeColorsFor(anchor) {
       const fallback = {
-        surface: 'rgba(255,255,255,.98)',
+        surface: '#fff',
         text: '#1f2329',
         tertiary: 'rgba(31,35,41,.55)',
         secondary: 'rgba(31,35,41,.72)',
@@ -137,11 +140,8 @@ window.__ModuleLoader__.load({
           ? anchor.parentElement
           : document.body
         if (host === null || host === undefined || typeof host.appendChild !== 'function') return fallback
-        // 0.8.x preferred the overlay/popover surface and border-l1; keep that
-        // order when the theme actually provides a readable surface, and fall
-        // back to the layer tokens only when the overlay would swallow the text.
+        // Restore the v0.8.0 card palette: overlay first, then layer-1.
         const overlay = probeColor(host, 'var(--dsw-alias-bg-overlay,transparent)', 'background')
-        const layer2 = probeColor(host, 'var(--dsw-alias-bg-layer-2,transparent)', 'background')
         const layer1 = probeColor(host, 'var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,transparent))', 'background')
         const text = probeColor(host, 'var(--dsw-alias-label-primary,#1f2329)')
         const tertiary = probeColor(host, 'var(--dsw-alias-label-tertiary,#86909c)')
@@ -158,10 +158,7 @@ window.__ModuleLoader__.load({
         const textValue = transparentColor(text) ? fallback.text : text
         const darkTheme = luminanceOf(textValue) > 0.55
         const pick = (value, fallbackValue) => transparentColor(value) ? fallbackValue : value
-        const textLuminance = luminanceOf(textValue)
-        const readableSurface = value => !transparentColor(value)
-          && Math.abs(luminanceOf(value) - textLuminance) >= 0.18
-        const surface = [overlay, layer2, layer1].find(readableSurface)
+        const surface = transparentColor(overlay) ? layer1 : overlay
         const border = !transparentColor(borderL1)
           ? borderL1
           : (!transparentColor(borderL2) ? borderL2 : (darkTheme ? 'rgba(255,255,255,.16)' : fallback.border))
@@ -189,6 +186,8 @@ window.__ModuleLoader__.load({
     function showFloatingTip(model, rect, anchor) {
       try {
         if (!canFloatTip() || rect === null || rect === undefined) return
+        floatingTipAnchor = anchor
+        floatingTipModel = model
         if (floatingTip === null) {
           floatingTip = document.createElement('div')
           floatingTip.setAttribute('role', 'tooltip')
@@ -198,11 +197,12 @@ window.__ModuleLoader__.load({
             'width:max-content', 'max-width:280px', 'padding:8px 10px',
             'border-radius:10px', 'font-size:12px', 'line-height:1.5',
             'text-align:left', 'white-space:normal',
-            'backdrop-filter:blur(10px) saturate(1.05)',
           ].join(';')
           document.body.appendChild(floatingTip)
         }
         const colors = themeColorsFor(anchor)
+        // v0.8.0 used an unblurred overlay surface; clear older inline styles.
+        floatingTip.style.backdropFilter = 'none'
         floatingTip.style.background = colors.surface
         floatingTip.style.color = colors.text
         floatingTip.style.border = `0.5px solid ${colors.border}`
@@ -271,15 +271,36 @@ window.__ModuleLoader__.load({
         floatingTip.style.left = `${Math.round(left)}px`
         floatingTip.style.top = `${Math.round(top)}px`
         floatingTip.style.visibility = 'visible'
+        if (!floatingTipListening && typeof window !== 'undefined'
+          && typeof window.addEventListener === 'function') {
+          window.addEventListener('scroll', refreshFloatingTip, true)
+          window.addEventListener('resize', refreshFloatingTip)
+          floatingTipListening = true
+        }
       } catch {
         // The in-tree card stays available when the viewport card cannot be built.
       }
     }
 
 
-    /** Hide the viewport-level node card. */
+    /** Refresh content and viewport position from the live anchor. */
+    function refreshFloatingTip() {
+      if (floatingTipAnchor === null || floatingTipModel === null
+        || typeof floatingTipAnchor.getBoundingClientRect !== 'function') return
+      showFloatingTip(floatingTipModel, floatingTipAnchor.getBoundingClientRect(), floatingTipAnchor)
+    }
+
+    /** Hide the viewport-level node card and release its global listeners. */
     function hideFloatingTip() {
       if (floatingTip !== null) floatingTip.style.display = 'none'
+      floatingTipAnchor = null
+      floatingTipModel = null
+      if (floatingTipListening && typeof window !== 'undefined'
+        && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('scroll', refreshFloatingTip, true)
+        window.removeEventListener('resize', refreshFloatingTip)
+      }
+      floatingTipListening = false
     }
 
     const NS = 'task-progress'
@@ -334,6 +355,38 @@ window.__ModuleLoader__.load({
         'card.noCorrection': '无需矫正',
         'card.correctedCount': '已矫正 {n} 次',
         'card.correctionRow': '第 {i} 次矫正，校正前 {from}%，矫正后 {to}%',
+        'diag.total': '评估 Token {n}（{kind}）',
+        'diag.calls': '{n} 次评估',
+        'diag.actual': '实测',
+        'diag.estimated': '本地估算',
+        'diag.local': '本地诊断 · 仅当前轮次，内容仅在本机内存',
+        'diag.prompt': '提交的 Prompt（system + user）',
+        'diag.report': '原始报告',
+        'diag.parsed': '解析后的进度详情',
+        'diag.none': '本节点没有评估调用',
+        'diag.budget': 'Token 预算已暂停旁路评估',
+        'view.progress': '进度',
+        'view.steps': '增强步骤',
+        'view.raw': '原始步骤',
+        'view.evidence': '证据',
+        'evidence.verified': '已验证 {n}%',
+        'evidence.estimated': '预计 {n}%',
+        'evidence.empty': '当前轮次还没有可验证计划',
+        'evidence.acceptance': '验收：{x}',
+        'evidence.planVersion': '计划 {v}',
+        'evidence.id': 'ID {id}',
+        'evidence.items': '{n} 条证据',
+        'evidence.pending': '待开始',
+        'evidence.removed': '已移除',
+        'settings.debug': '本地调试诊断',
+        'settings.debug.desc': '显示 Token、Prompt、评估报告和原始工具事件。默认关闭；仅用于本机评估与测试。',
+        'settings.changelog': '更新日志',
+        'settings.changelog.empty': '当前版本暂无更新日志。',
+        'settings.changelog.expand': '展开更新日志',
+        'settings.changelog.collapse': '收起更新日志',
+        'view.rawNote': '原始事件直接来自 DSH 日志；进度评估不会改变事实。',
+        'view.linked': '关联 {n} 步',
+        'view.noLinked': '本节点暂无关联原始步骤',
         'footer.view': '查看本次任务节点',
         'list.expand': '展开节点列表',
         'list.collapse': '收起节点列表',
@@ -424,6 +477,38 @@ window.__ModuleLoader__.load({
         'card.noCorrection': 'No correction needed',
         'card.correctedCount': 'Corrected {n} times',
         'card.correctionRow': 'Correction {i}: {from}% → {to}%',
+        'diag.total': '{n} eval tokens ({kind})',
+        'diag.calls': '{n} evaluations',
+        'diag.actual': 'provider usage',
+        'diag.estimated': 'local estimate',
+        'diag.local': 'Local diagnostics · current turn only, local Host/page memory',
+        'diag.prompt': 'Submitted prompt (system + user)',
+        'diag.report': 'Raw report',
+        'diag.parsed': 'Parsed progress details',
+        'diag.none': 'No evaluation calls for this node',
+        'diag.budget': 'Token budget paused side-channel evaluations',
+        'view.progress': 'Progress',
+        'view.steps': 'Enhanced steps',
+        'view.raw': 'Raw steps',
+        'view.evidence': 'Evidence',
+        'evidence.verified': 'Verified {n}%',
+        'evidence.estimated': 'Estimated {n}%',
+        'evidence.empty': 'No verifiable plan for this turn yet',
+        'evidence.acceptance': 'Acceptance: {x}',
+        'evidence.planVersion': 'Plan {v}',
+        'evidence.id': 'ID {id}',
+        'evidence.items': '{n} evidence items',
+        'evidence.pending': 'Pending',
+        'evidence.removed': 'Removed',
+        'settings.debug': 'Local diagnostics',
+        'settings.debug.desc': 'Show tokens, prompts, reports and raw tool events. Off by default; for local evaluation only.',
+        'settings.changelog': 'Changelog',
+        'settings.changelog.empty': 'No changelog is available for this version.',
+        'settings.changelog.expand': 'Show changelog',
+        'settings.changelog.collapse': 'Hide changelog',
+        'view.rawNote': 'Raw events come directly from the DSH log; estimates never change the facts.',
+        'view.linked': '{n} linked steps',
+        'view.noLinked': 'No raw steps linked to this node',
         'footer.view': "View this task's nodes",
         'list.expand': 'Expand node list',
         'list.collapse': 'Collapse node list',
@@ -497,6 +582,29 @@ window.__ModuleLoader__.load({
       const template = dict[key] !== undefined ? dict[key] : key
       if (params === undefined) return template
       return template.replace(/\{(\w+)\}/gu, (whole, name) => (params[name] === undefined ? whole : String(params[name])))
+    }
+
+    /** Whether a DSH locale id selects the Chinese changelog (zh, zh-CN, ...). */
+    function isChineseLocale(locale) {
+      return /^zh(?:[-_]|$)/iu.test(String(locale ?? '').trim())
+    }
+
+    /**
+     * Select the short Settings-facing summary for the active DSH locale.
+     * Chinese locales get the Chinese summary; English and every other locale
+     * get the English one. Older Hosts without a summary fall back to the full
+     * section; missing translations fall back to the other language.
+     */
+    function localizedChangelog(judgements, locale) {
+      const source = judgements !== null && judgements !== undefined && typeof judgements === 'object' ? judgements : {}
+      const en = typeof source.changelog === 'string' ? source.changelog : ''
+      const zh = typeof source.changelogZh === 'string' ? source.changelogZh : ''
+      const enSummary = typeof source.changelogSummary === 'string' ? source.changelogSummary : ''
+      const zhSummary = typeof source.changelogSummaryZh === 'string' ? source.changelogSummaryZh : ''
+      if (isChineseLocale(locale)) {
+        return zhSummary !== '' ? zhSummary : (zh !== '' ? zh : (enSummary !== '' ? enSummary : en))
+      }
+      return enSummary !== '' ? enSummary : (en !== '' ? en : (zhSummary !== '' ? zhSummary : zh))
     }
 
     /** Keep a completed bar on screen briefly, then hide it. */
@@ -601,11 +709,8 @@ window.__ModuleLoader__.load({
       '.dtp-node:hover .dtp-node-dot,.dtp-node:focus-visible .dtp-node-dot{transform:scale(1.35);}',
       '.dtp-tip{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);',
       'display:flex;flex-direction:column;gap:3px;width:max-content;max-width:280px;padding:8px 10px;',
-      'border-radius:10px;border:0.5px solid var(--dsw-alias-border-l1,var(--dsw-alias-border-l2,rgba(0,0,0,.10)));',
-      // Prefer the same surface token the other cards use; the overlay token is
-      // a tint that appearance themes may leave light while turning text white.
-      'background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-layer-2,#fff)));',
-      'backdrop-filter:blur(10px) saturate(1.05);',
+      'border-radius:10px;border:0.5px solid var(--dsw-alias-border-l1);',
+      'background:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1,#fff));',
       'box-shadow:0 8px 28px rgba(0,0,0,.18);color:var(--dsw-alias-label-primary);',
       'font-size:12px;line-height:1.5;pointer-events:none;z-index:20;text-align:left;white-space:normal;}',
       '.dtp-node[data-edge="start"] .dtp-tip{left:-4px;transform:none;}',
@@ -739,7 +844,14 @@ window.__ModuleLoader__.load({
     function railPosition(value) {
       const number = Number(value)
       if (!Number.isFinite(number)) return 0
-      return Math.max(0, Math.min(99, Math.round(number * 10) / 10))
+      return Math.max(0, Math.min(100, Math.round(number * 10) / 10))
+    }
+
+    /** Current-turn evidence ledger, if the Host has a verifiable plan. */
+    function evidenceOf(store, sessionId, turn) {
+      const value = store !== null && store !== undefined && sessionId !== undefined
+        && store.evidence !== null && store.evidence !== undefined ? store.evidence[sessionId] : undefined
+      return value !== undefined && value !== null && value.turn === turn ? value : undefined
     }
 
     /** The open turn's milestone rail from the polled Host value. */
@@ -778,19 +890,28 @@ window.__ModuleLoader__.load({
      * page is visible.
      */
     function createJudgementStore(url) {
-      let snapshot = { sessions: {}, rails: {}, simple: {}, style: null, version: '' }
+      let snapshot = { sessions: {}, rails: {}, simple: {}, diagnostics: {}, workSteps: {}, evidence: {}, style: null, version: '', changelog: '', changelogZh: '', changelogSummary: '', changelogSummaryZh: '', previousVersion: '' }
       let timer = null
       let inFlight = false
+      let pollAgain = false
+      let subscriptionVersion = 0
       const listeners = new Set()
+      const sessionRefs = new Map()
       const emit = () => { for (const listener of listeners) listener() }
       const poll = async () => {
-        if (inFlight) return
+        if (inFlight) { pollAgain = true; return }
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
         inFlight = true
+        const requestVersion = subscriptionVersion
         try {
-          const response = await fetch(url, { headers: { accept: 'application/json' }, cache: 'no-store' })
+          const query = [...sessionRefs.keys()].sort()
+            .map(id => `session=${encodeURIComponent(id)}`).join('&')
+          const response = await fetch(query === '' ? url : `${url}?${query}`, { headers: { accept: 'application/json' }, cache: 'no-store' })
           if (!response.ok) return
           const body = await response.json()
+          // A subscription swap during fetch makes the whole response stale:
+          // do not resurrect removed rails or erase a newer session snapshot.
+          if (requestVersion !== subscriptionVersion) return
           const value = body !== null && typeof body === 'object' && body.ok === true
             && body.value !== null && typeof body.value === 'object' ? body.value : undefined
           if (value === undefined) return
@@ -799,7 +920,15 @@ window.__ModuleLoader__.load({
           const style = value.style !== null && typeof value.style === 'object' ? value.style : null
           const version = typeof value.version === 'string' ? value.version : ''
           const simple = value.simple !== null && typeof value.simple === 'object' ? value.simple : {}
-          const next = { sessions, rails, simple, style, version }
+          const diagnostics = value.diagnostics !== null && typeof value.diagnostics === 'object' ? value.diagnostics : {}
+          const workSteps = value.workSteps !== null && typeof value.workSteps === 'object' ? value.workSteps : {}
+          const evidence = value.evidence !== null && typeof value.evidence === 'object' ? value.evidence : {}
+          const changelog = typeof value.changelog === 'string' ? value.changelog : ''
+          const changelogZh = typeof value.changelogZh === 'string' ? value.changelogZh : ''
+          const changelogSummary = typeof value.changelogSummary === 'string' ? value.changelogSummary : ''
+          const changelogSummaryZh = typeof value.changelogSummaryZh === 'string' ? value.changelogSummaryZh : ''
+          const previousVersion = typeof value.previousVersion === 'string' ? value.previousVersion : ''
+          const next = { sessions, rails, simple, diagnostics, workSteps, evidence, style, version, changelog, changelogZh, changelogSummary, changelogSummaryZh, previousVersion }
           if (JSON.stringify(next) === JSON.stringify(snapshot)) return
           snapshot = next
           emit()
@@ -807,18 +936,56 @@ window.__ModuleLoader__.load({
           // A failing endpoint degrades to the projection's own value.
         } finally {
           inFlight = false
+          if (pollAgain) {
+            pollAgain = false
+            if (listeners.size > 0) void poll()
+          }
         }
       }
       return {
         getSnapshot: () => snapshot,
-        subscribe(listener) {
+        subscribe(listener, sessionId) {
           listeners.add(listener)
+          const watched = typeof sessionId === 'string' && sessionId !== '' ? sessionId : undefined
+          if (watched !== undefined) {
+            if (!sessionRefs.has(watched)) subscriptionVersion += 1
+            sessionRefs.set(watched, (sessionRefs.get(watched) ?? 0) + 1)
+          }
           if (timer === null) {
             void poll()
             timer = setInterval(() => { void poll() }, JUDGE_POLL_MS)
-          }
+          } else if (watched !== undefined) void poll()
           return () => {
             listeners.delete(listener)
+            if (watched !== undefined) {
+              const count = (sessionRefs.get(watched) ?? 1) - 1
+              if (count > 0) sessionRefs.set(watched, count)
+              else {
+                sessionRefs.delete(watched)
+                subscriptionVersion += 1
+                if (listeners.size > 0) void poll()
+                if (snapshot.rails[watched] !== undefined) {
+                  const rails = { ...snapshot.rails }
+                  delete rails[watched]
+                  snapshot = { ...snapshot, rails }
+                }
+                if (snapshot.diagnostics[watched] !== undefined) {
+                  const diagnostics = { ...snapshot.diagnostics }
+                  delete diagnostics[watched]
+                  snapshot = { ...snapshot, diagnostics }
+                }
+                if (snapshot.workSteps[watched] !== undefined) {
+                  const workSteps = { ...snapshot.workSteps }
+                  delete workSteps[watched]
+                  snapshot = { ...snapshot, workSteps }
+                }
+                if (snapshot.evidence[watched] !== undefined) {
+                  const evidence = { ...snapshot.evidence }
+                  delete evidence[watched]
+                  snapshot = { ...snapshot, evidence }
+                }
+              }
+            }
             if (listeners.size === 0 && timer !== null) {
               clearInterval(timer)
               timer = null
@@ -1017,13 +1184,47 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** Whether the Host marked this turn as a simple question. */
-    function simpleOf(store, sessionId, progress) {
-      if (store === null || store === undefined || sessionId === undefined) return false
+    /** Local-only diagnostics preference; disabled unless explicitly enabled. */
+    function createDebugStore() {
+      const KEY = 'dsh-task-progress.debug'
+      let snapshot = false
+      try { snapshot = window.localStorage.getItem(KEY) === '1' } catch {}
+      const listeners = new Set()
+      return {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        set(value) {
+          snapshot = value === true
+          try { window.localStorage.setItem(KEY, snapshot ? '1' : '0') } catch {}
+          for (const listener of listeners) listener()
+        },
+      }
+    }
+
+    /** Local fallback while the Host flag is unavailable for this turn. */
+    function simpleTurnOf(progress, now, settings) {
+      if (progress === undefined || progress === null || progress.turn <= 0) return false
+      if (settings === null || settings === undefined || settings.mode === 'off') return false
+      if (progress.modelPercent >= 0 || (progress.tools ?? 0) > 0) return false
+      const chars = (progress.taskChars ?? 0) + (progress.replyChars ?? 0)
+      if (chars > (settings.chars ?? 1200)) return false
+      const seconds = Number(settings.seconds ?? 30)
+      if (!(seconds > 0) || !(progress.startedAt > 0)) return false
+      const enteredAt = progress.done === true && progress.updatedAt > 0 ? progress.updatedAt : now
+      const elapsed = enteredAt - progress.startedAt
+      return elapsed >= 0 && elapsed <= seconds * 1000
+    }
+
+    /** Host truth wins when present; otherwise preserve immediate local behavior. */
+    function simpleOf(store, sessionId, progress, settings, now) {
       if (progress === null || progress === undefined || progress.turn <= 0) return false
-      const map = store.simple
-      const entry = map !== null && map !== undefined ? map[sessionId] : undefined
-      return entry !== null && entry !== undefined && entry.turn === progress.turn && entry.simple === true
+      const map = store !== null && store !== undefined ? store.simple : undefined
+      const entry = map !== null && map !== undefined && sessionId !== undefined ? map[sessionId] : undefined
+      if (entry !== null && entry !== undefined && entry.turn === progress.turn) return entry.simple === true
+      return simpleTurnOf(progress, now, settings)
     }
 
     /**
@@ -1037,6 +1238,9 @@ window.__ModuleLoader__.load({
       if (progress === undefined || progress === null || progress.turn <= 0) return progress
       if (progress.done === true) {
         if (progress.endedEarly !== true) return progress
+        // A final model checkpoint remains authoritative after an early end.
+        // The judge may be older than that checkpoint and must not roll it back.
+        if (progress.source === 'model') return progress
         if (judgement === undefined || judgement === null || judgement.turn !== progress.turn) return progress
         const earlyAt = typeof judgement.at === 'number' ? judgement.at : 0
         if (earlyAt < progress.startedAt || !(judgement.percent >= 0)) return progress
@@ -1077,11 +1281,13 @@ window.__ModuleLoader__.load({
       return function ProgressDock(props) {
         const t = props.t
         const raw = props.useProjection('taskProgress')
-        const store = useJudgements()
+        const sessionId = props.session !== undefined && props.session !== null ? props.session.sessionId : undefined
+        const store = useJudgements(sessionId)
         // Every hook must run before the first early return: the strip mounts
         // hidden and becomes visible later, so a hook added below a `return`
         // would change the hook count between renders and crash the slot.
         const local = useStyle()
+        const simpleSettings = useSimple()
         const [hovered, setHovered] = React.useState(null)
         const [listOpen, setListOpen] = React.useState(false)
         // The rail folds by pixel distance, so it has to know its real length.
@@ -1089,12 +1295,25 @@ window.__ModuleLoader__.load({
         const barRef = React.useRef(null)
         const entries = store !== null && store !== undefined && store.sessions !== null && store.sessions !== undefined
           ? store.sessions : {}
-        const sessionId = props.session !== undefined && props.session !== null ? props.session.sessionId : undefined
-        const progress = mergeJudgement(
+        const judgedProgress = mergeJudgement(
           raw,
           sessionId !== undefined ? entries[sessionId] : undefined,
           Date.now(),
         )
+        const evidence = evidenceOf(store, sessionId, judgedProgress !== undefined && judgedProgress !== null ? judgedProgress.turn : undefined)
+        const useVerified = judgedProgress !== undefined && judgedProgress !== null
+          && evidence !== undefined && evidence.verifiedPercent !== null
+          && (!judgedProgress.done || judgedProgress.endedEarly === true)
+        const progress = useVerified
+          ? {
+            ...judgedProgress,
+            percent: evidence.verifiedPercent,
+            milestone: evidence.current?.title ?? judgedProgress.milestone,
+            next: evidence.next?.title ?? judgedProgress.next,
+            source: 'evidence',
+            estimatedPercent: judgedProgress.percent,
+          }
+          : judgedProgress
         const running = props.session !== undefined && props.session !== null && props.session.running === true
         // A finished task stops counting as active immediately: the linger below
         // keeps the completed bar for a moment, then hides it even while the
@@ -1102,8 +1321,29 @@ window.__ModuleLoader__.load({
         const active = running && progress !== undefined && progress !== null && progress.turn > 0 && progress.done !== true
         const visible = useLinger(active, LINGER_MS)
         const now = useNow(visible)
+        const hasTurn = visible && progress !== undefined && progress !== null && progress.turn !== 0
+        const done = hasTurn && progress.done === true
+        const endedEarly = done && progress.endedEarly === true
+        const known = hasTurn && progress.percent >= 0
+        const simple = simpleOf(store, sessionId, progress, simpleSettings, now)
+        const elapsed = hasTurn && progress.startedAt > 0 ? now - progress.startedAt : 0
+        // Until the model answers or calls a tool there is nothing to classify:
+        // a slow first token must not flash the simple-task line (or a bar) and
+        // then switch. The strip stays hidden during that wait.
+        const awaitingModel = hasTurn && !done && !known && (progress.replyChars ?? 0) === 0 && (progress.tools ?? 0) === 0
+        // A long first step (or a long tool batch) has no checkpoint yet: the
+        // model is blocked and cannot report. Show that a task is under
+        // evaluation instead of leaving the row blank or inventing a number.
+        const evaluating = hasTurn && !awaitingModel && !simple && !done && !known && progress.startedAt > 0
+          && elapsed >= EVALUATING_AFTER_MS
+        // A simple Q&A gets one quiet line instead of a bar, but only once it is
+        // answering (or the turn has ended).
+        const showSimple = hasTurn && !awaitingModel && simple && !endedEarly && (done || elapsed >= EVALUATING_AFTER_MS)
+        // The ref is null whenever an early branch returns null. Re-run when the
+        // bar actually appears, not merely when the lingering session changes.
+        const barVisible = hasTurn && !awaitingModel && !showSimple && (done || known || evaluating)
         React.useEffect(() => {
-          if (!visible) return undefined
+          if (!barVisible) return undefined
           const node = barRef.current
           if (node === null || node === undefined || typeof ResizeObserver !== 'function') return undefined
           const apply = width => {
@@ -1117,26 +1357,10 @@ window.__ModuleLoader__.load({
           })
           observer.observe(node)
           return () => observer.disconnect()
-        }, [visible])
+        }, [barVisible])
         React.useEffect(() => () => hideFloatingTip(), [])
-        if (!visible || progress === undefined || progress === null || progress.turn === 0) return null
-        const done = progress.done === true
-        const endedEarly = done && progress.endedEarly === true
-        const known = progress.percent >= 0
-        const simple = simpleOf(store, sessionId, progress)
-        const elapsed = progress.startedAt > 0 ? now - progress.startedAt : 0
-        // Until the model answers or calls a tool there is nothing to classify:
-        // a slow first token must not flash the simple-task line (or a bar) and
-        // then switch. The strip stays hidden during that wait.
-        const awaitingModel = !done && !known && (progress.replyChars ?? 0) === 0 && (progress.tools ?? 0) === 0
-        // A long first step (or a long tool batch) has no checkpoint yet: the
-        // model is blocked and cannot report. Show that a task is under
-        // evaluation instead of leaving the row blank or inventing a number.
-        const evaluating = !awaitingModel && !simple && !done && !known && progress.startedAt > 0
-          && elapsed >= EVALUATING_AFTER_MS
-        // A simple Q&A gets one quiet line instead of a bar, but only once it is
-        // answering (or the turn has ended).
-        const showSimple = !awaitingModel && simple && !endedEarly && (done || elapsed >= EVALUATING_AFTER_MS)
+        React.useEffect(() => { if (hovered !== null) refreshFloatingTip() })
+        if (!hasTurn) return null
         if (awaitingModel || (!done && !known && !evaluating && !showSimple)) return null
         if (showSimple) {
           return h(
@@ -1187,8 +1411,8 @@ window.__ModuleLoader__.load({
           .map((step, index) => ({ step, index }))
           .filter(entry => entry.step !== null && typeof entry.step === 'object')
         const closedEntries = allEntries.filter(entry => entry.step.endedAt > 0)
-        const currentPercent = known ? Math.max(0, Math.min(100, progress.percent)) : 100
-        const ceiling = done ? 100 : currentPercent
+        const currentPercent = known ? Math.max(0, Math.min(100, progress.percent)) : (endedEarly ? 0 : 100)
+        const ceiling = done && !endedEarly ? 100 : currentPercent
         // A node's x is the percentage it was recorded at when its step was
         // superseded — never an even slice of the rail by node count. A
         // downward re-estimate must not push a later node left of an earlier
@@ -1286,6 +1510,21 @@ window.__ModuleLoader__.load({
           if (cluster && group.entries[0] !== entry) continue
           const { step, index } = entry
           const position = railPosition(cluster ? group.position : entry.position)
+          const x = (position / 100) * barPx
+          const liveX = (railPosition(currentPercent) / 100) * barPx
+          let collisionOffset = 0
+          if (showCurrent && Math.abs(x - liveX) < gapPx) {
+            const left = liveX - gapPx
+            const right = liveX + gapPx
+            const canLeft = left >= 0
+            const canRight = right <= barPx
+            let target = x
+            if (x <= liveX && canLeft) target = left
+            else if (x >= liveX && canRight) target = right
+            else if (canLeft) target = left
+            else if (canRight) target = right
+            collisionOffset = target - x
+          }
           const label = step.label || ''
           const took = durationText(t, step.durationMs)
           const finished = timeText(step.endedAt)
@@ -1337,7 +1576,10 @@ window.__ModuleLoader__.load({
               key,
               type: 'button',
               className: cluster ? 'dtp-node dtp-node-cluster' : 'dtp-node',
-              style: { left: `${position}%` },
+              style: {
+                left: `${position}%`,
+                transform: collisionOffset === 0 ? undefined : `translateX(${Math.round(collisionOffset)}px)`,
+              },
               'data-edge': edge(position),
               'aria-label': cluster
                 ? tt(t, 'step.clusterAria', { a: first, b: last, n: group.entries.length })
@@ -1383,9 +1625,7 @@ window.__ModuleLoader__.load({
         }
         if (showCurrent) {
           const index = currentNumber
-          const nodeWidth = tuned.nodeSize + 8
-          const inset = barWidth > 1 ? (nodeWidth / 2 / barWidth) * 100 : 0
-          const position = railPosition(Math.max(inset, Math.min(100 - inset, progress.percent)))
+          const position = railPosition(progress.percent)
           const took = durationText(t, Math.max(0, now - currentSince))
           const key = 'current'
           const activeNode = hovered === key
@@ -1512,6 +1752,9 @@ window.__ModuleLoader__.load({
                 : null,
               h('span', { className: 'dtp-phase' }, phase),
               detail === '' ? null : withTooltip(detail, h('span', { className: 'dtp-text' }, detail), 'top', { onlyWhenClipped: true }),
+              !evaluating && progress.estimatedPercent !== undefined && progress.estimatedPercent !== percent
+                ? h('span', { className: 'dtp-eta' }, tt(t, 'evidence.estimated', { n: progress.estimatedPercent }))
+                : null,
               evaluating
                 ? h('span', { className: 'dtp-eta' }, tt(t, 'progress.elapsed', { t: clock(elapsed) }))
                 : etaRange !== null
@@ -1570,7 +1813,7 @@ window.__ModuleLoader__.load({
     function makeRowTrailing(sessions, useJudgements, useStyle, useSimple) {
       return function RowTrailing(props) {
         const t = props.t
-        const judgements = useJudgements()
+        const simpleSettings = useSimple()
         // Hooks stay above every early return (the row mounts only for some
         // sessions), so the ring can reuse the same appearance overrides.
         const local = useStyle()
@@ -1581,6 +1824,8 @@ window.__ModuleLoader__.load({
         const summary = state !== null && state !== undefined && state.byId !== undefined
           ? state.byId[props.sessionId]
           : undefined
+        // Idle rows need no rail polling; subscribe only when this row can show.
+        const judgements = useJudgements(summary !== null && summary !== undefined && summary.running === true ? props.sessionId : undefined)
         if (summary === undefined || summary === null) return null
         if (summary.blank === true || summary.running !== true) return null
         if (summary.parentSessionId !== undefined || summary.origin === 'subagent') return null
@@ -1599,7 +1844,7 @@ window.__ModuleLoader__.load({
         )
         if (progress === undefined || progress === null || progress.turn === 0) return null
         if (progress.done === true || !(progress.percent >= 0)) return null
-        if (simpleOf(judgements, props.sessionId, progress)) return null
+        if (simpleOf(judgements, props.sessionId, progress, simpleSettings, Date.now())) return null
         const percent = progress.percent
         // The ring follows the same configured color as the composer bar.
         const tuned = resolveStyle(
@@ -1697,6 +1942,9 @@ window.__ModuleLoader__.load({
       '.dtp-set-text-input{width:150px;height:30px;box-sizing:border-box;padding:0 8px;border-radius:8px;',
       'border:0.5px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-primary);',
       'font:inherit;font-size:13px;}',
+      '.dtp-set-changelog{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;',
+      'margin:0;padding:10px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:8px;',
+      'font:inherit;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary);background:transparent;}',
       '.dtp-set-preview{display:flex;flex-direction:column;gap:4px;padding:14px 0;',
       'border-bottom:0.5px solid var(--dsw-alias-border-l2);}',
       '.dtp-set-track{position:relative;width:100%;border-radius:999px;',
@@ -1718,6 +1966,13 @@ window.__ModuleLoader__.load({
       'border:0.5px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-primary);}',
       '.dtp-set-btn:hover:enabled{background:var(--dsw-alias-interactive-bg-hover);}',
       '.dtp-set-btn:disabled{opacity:.45;cursor:default;}',
+      '.dtp-changelog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}',
+      '.dtp-changelog-copy{min-width:0;display:flex;flex-direction:column;gap:4px;}',
+      '.dtp-changelog-toggle{flex:none;display:inline-flex;align-items:center;gap:5px;padding:0 10px;',
+      'font-size:12px;white-space:nowrap;}',
+      '.dtp-changelog-toggle:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px;}',
+      '.dtp-changelog-chevron{display:inline-block;font-size:10px;line-height:1;transition:transform .16s ease;}',
+      '.dtp-changelog-chevron[data-open]{transform:rotate(90deg);}',
     ].join('')
 
     const PANEL_CSS = [
@@ -1765,6 +2020,39 @@ window.__ModuleLoader__.load({
       '.dtp-card-correction-head{color:var(--dsw-alias-label-secondary);}',
       '.dtp-card-label{margin-top:3px;color:var(--dsw-alias-label-primary);word-break:break-word;}',
       '.dtp-card-meta{margin-top:2px;color:var(--dsw-alias-label-tertiary);font-size:.85em;}',
+      '.dtp-panel-tokens{color:var(--dsw-alias-label-secondary);font-size:.85em;font-variant-numeric:tabular-nums;}',
+      '.dtp-panel-debug{color:var(--dsw-alias-label-tertiary);font-size:11px;}',
+      '.dtp-card-tokens{color:var(--dsw-alias-label-secondary);font-size:.78em;font-variant-numeric:tabular-nums;}',
+      '.dtp-diag{margin-top:7px;padding-top:6px;border-top:0.5px solid var(--dsw-alias-border-l1);}',
+      '.dtp-diag-summary{color:var(--dsw-alias-label-secondary);margin-bottom:4px;}',
+      '.dtp-diag-event{margin-top:5px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:7px;padding:5px 7px;}',
+      '.dtp-diag-event summary{cursor:pointer;color:var(--dsw-alias-label-secondary);}',
+      '.dtp-diag-caption{margin-top:6px;color:var(--dsw-alias-label-tertiary);font-weight:600;}',
+      '.dtp-diag pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto;',
+      'margin:3px 0 0;padding:6px;background:transparent;border:0.5px solid var(--dsw-alias-border-l1);',
+      'border-radius:6px;font-size:11px;line-height:1.45;font-variant-numeric:normal;}',
+      '.dtp-diag-error{color:var(--dsw-alias-state-warning-primary,#d97706);}',
+      '.dtp-panel-tabs{display:flex;gap:5px;flex-wrap:wrap;}',
+      '.dtp-panel-tab{height:26px;padding:0 9px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:999px;',
+      'background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;font:inherit;font-size:11px;}',
+      '.dtp-panel-tab[data-active]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2);}',
+      '.dtp-panel-tab:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px;}',
+      '.dtp-panel-note{color:var(--dsw-alias-label-tertiary);font-size:11px;}',
+      '.dtp-work-step,.dtp-raw-step{margin-top:5px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:7px;padding:5px 7px;}',
+      '.dtp-work-step summary,.dtp-raw-step summary{cursor:pointer;color:var(--dsw-alias-label-secondary);}',
+      '.dtp-work-summary{margin-top:4px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere;}',
+      '.dtp-work-step pre,.dtp-raw-step pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;',
+      'margin:5px 0 0;padding:6px;background:transparent;border:0.5px solid var(--dsw-alias-border-l1);border-radius:6px;font-size:11px;}',
+      '.dtp-panel-verified{color:var(--dsw-alias-state-success-primary,#16a34a);font-size:.85em;font-variant-numeric:tabular-nums;}',
+      '.dtp-evidence-list{display:flex;flex-direction:column;gap:8px;}',
+      '.dtp-evidence-item{padding:9px 10px;border:0.5px solid var(--dsw-alias-border-l1);border-radius:10px;',
+      'background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base,#fff));}',
+      '.dtp-evidence-head{display:flex;gap:7px;align-items:center;flex-wrap:wrap;}',
+      '.dtp-evidence-id{color:var(--dsw-alias-label-tertiary);font-size:.75em;overflow-wrap:anywhere;}',
+      '.dtp-evidence-meta{margin-top:4px;color:var(--dsw-alias-label-secondary);font-size:.85em;}',
+      '.dtp-evidence-detail{margin-top:5px;}',
+      '.dtp-evidence-detail summary{cursor:pointer;color:var(--dsw-alias-label-secondary);}',
+      '.dtp-evidence-entry{margin-top:5px;color:var(--dsw-alias-label-tertiary);font-size:11px;overflow-wrap:anywhere;}',
       '.dtp-panel-empty{padding:18px 4px;text-align:center;color:var(--dsw-alias-label-tertiary);}',
     ].join('')
 
@@ -1785,14 +2073,19 @@ window.__ModuleLoader__.load({
      * @param useStyle - hook over the overrides.
      * @param useJudgements - hook over the evaluator store (carries the Host config).
      */
-    function makeSettingsPage(store, useStyle, useJudgements, simpleStore, useSimple) {
+    function makeSettingsPage(store, useStyle, useJudgements, simpleStore, useSimple, debugStore, useDebug, useLocaleId) {
       return function TaskProgressSettings(props) {
         const t = props.t
         const [hoveredPreview, setHoveredPreview] = React.useState(null)
+        const [changelogOpen, setChangelogOpen] = React.useState(false)
         React.useEffect(() => () => hideFloatingTip(), [])
+        React.useEffect(() => { if (hoveredPreview !== null) refreshFloatingTip() })
         const local = useStyle()
         const judgements = useJudgements()
         const simple = useSimple()
+        const debug = useDebug()
+        const activeLocale = useLocaleId()
+        const changelog = localizedChangelog(judgements, activeLocale)
         const tuned = resolveStyle(
           judgements !== null && judgements !== undefined ? judgements.style : null,
           local,
@@ -1856,7 +2149,10 @@ window.__ModuleLoader__.load({
             badge: tt(t, live ? 'step.running' : 'done'),
             badgeLive: live,
             title: label,
-            lines: [{ text: meta, tone: 'meta' }],
+            lines: [
+              ...(live ? [{ text: tt(t, 'progress.next', { x: tt(t, 'settings.preview.next') }), tone: 'sub' }] : []),
+              { text: meta, tone: 'meta' },
+            ],
           }
           const hoverIn = event => {
             setHoveredPreview(key)
@@ -2044,6 +2340,45 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
+            h('div', { className: 'dtp-simple-card', key: 'debug-card' },
+              h('div', { className: 'dtp-simple-card-headline' },
+                h('div', { className: 'dtp-simple-card-title' }, tt(t, 'settings.debug')),
+                h('span', { className: 'dtp-switch-slot' },
+                  DshSwitch !== null
+                    ? h(DshSwitch, { checked: debug, className: 'dtp-debug-switch', onChange: next => debugStore.set(next), label: tt(t, 'settings.debug') })
+                    : h('button', {
+                      type: 'button', role: 'switch', className: 'dtp-switch dtp-debug-switch',
+                      'aria-checked': debug, 'aria-label': tt(t, 'settings.debug'), 'data-on': debug ? '' : undefined,
+                      onClick: () => debugStore.set(!debug),
+                    }, h('span', { className: 'dtp-switch-knob' })),
+                ),
+              ),
+              h('div', { className: 'dtp-simple-card-desc' }, tt(t, 'settings.debug.desc')),
+            ),
+            h('section', { className: 'dtp-simple-card', key: 'changelog-card' },
+              h('div', { className: 'dtp-changelog-head' },
+                h('div', { className: 'dtp-changelog-copy' },
+                  h('div', { className: 'dtp-simple-card-title' }, tt(t, 'settings.changelog')),
+                ),
+                h('button', {
+                  type: 'button',
+                  className: 'dtp-set-btn dtp-changelog-toggle',
+                  'aria-expanded': changelogOpen,
+                  'aria-controls': 'dtp-changelog-body',
+                  onClick: () => setChangelogOpen(open => !open),
+                },
+                h('span', {
+                  className: 'dtp-changelog-chevron',
+                  'aria-hidden': 'true',
+                  'data-open': changelogOpen ? '' : undefined,
+                }, '▸'),
+                tt(t, changelogOpen ? 'settings.changelog.collapse' : 'settings.changelog.expand')),
+              ),
+              changelogOpen
+                ? h('pre', { id: 'dtp-changelog-body', className: 'dtp-set-changelog' },
+                  changelog !== '' ? changelog : tt(t, 'settings.changelog.empty'))
+                : null,
+            ),
             h('div', { className: 'dtp-set-actions' },
               h('button', {
                 type: 'button', className: 'dtp-set-btn', disabled: !overridden,
@@ -2056,11 +2391,11 @@ window.__ModuleLoader__.load({
     }
 
     /** The right Sidebar tab: every node of the completed turn as a card, in time order. */
-    function makeNodePanel(useJudgements, sessions) {
+    function makeNodePanel(useJudgements, sessions, useDebug) {
       return function NodePanel(props) {
         const t = props.t
         const sessionId = props.sessionId
-        const judgements = useJudgements()
+        const judgements = useJudgements(sessionId)
         const state = React.useSyncExternalStore(
           listener => (sessions !== null && sessions !== undefined && sessions.list !== null
             && sessions.list !== undefined && typeof sessions.list.subscribe === 'function'
@@ -2072,9 +2407,24 @@ window.__ModuleLoader__.load({
             : undefined),
         )
         const [openCards, setOpenCards] = React.useState({})
-        const rail = sessionId !== undefined && judgements !== null && judgements !== undefined
+        const [storedView, setView] = React.useState('progress')
+        const debug = useDebug()
+        const view = !debug && storedView === 'raw' ? 'progress' : storedView
+        const storedRail = sessionId !== undefined && judgements !== null && judgements !== undefined
           && judgements.rails !== null && judgements.rails !== undefined
           ? judgements.rails[sessionId]
+          : undefined
+        const diagnostics = sessionId !== undefined && judgements !== null && judgements !== undefined
+          && judgements.diagnostics !== null && judgements.diagnostics !== undefined
+          ? judgements.diagnostics[sessionId]
+          : undefined
+        const rawSteps = sessionId !== undefined && judgements !== null && judgements !== undefined
+          && judgements.workSteps !== null && judgements.workSteps !== undefined
+          ? judgements.workSteps[sessionId]
+          : undefined
+        const evidence = sessionId !== undefined && judgements !== null && judgements !== undefined
+          && judgements.evidence !== null && judgements.evidence !== undefined
+          ? judgements.evidence[sessionId]
           : undefined
         const summary = state !== null && state !== undefined && state.byId !== undefined
           ? state.byId[sessionId]
@@ -2095,6 +2445,23 @@ window.__ModuleLoader__.load({
             : undefined,
           Date.now(),
         )
+        // A newer projection is authoritative even before the Host's next sweep.
+        // Historical sessions without a projection may still open their stored rail.
+        const rail = storedRail !== undefined && storedRail !== null
+          && (progress === undefined || progress === null || storedRail.turn === progress.turn)
+          ? storedRail
+          : undefined
+        const progressTurn = progress !== undefined && progress !== null ? progress.turn : rail?.turn
+        const workSteps = rawSteps !== undefined && rawSteps !== null && rawSteps.turn === progressTurn && Array.isArray(rawSteps.steps)
+          ? rawSteps.steps
+          : []
+        const ledger = evidence !== undefined && evidence !== null && evidence.turn === progressTurn
+          && Array.isArray(evidence.milestones) && evidence.milestones.length > 0
+          ? evidence
+          : undefined
+        const diagnostic = debug && diagnostics !== undefined && diagnostics !== null
+          && diagnostics.turn === progressTurn
+          ? diagnostics : undefined
         // The Host closes the last node on its next sweep; the completed
         // turn's card should not read "in progress" in the meantime.
         const done = progress !== undefined && progress !== null && progress.done === true
@@ -2115,6 +2482,35 @@ window.__ModuleLoader__.load({
           ? Number(steps[steps.length - 1].seq)
           : -1
         const panelTotal = panelLastSeq >= 0 ? panelLastSeq + 1 : steps.length
+        const usageKind = usage => tt(t, usage !== undefined && usage.estimated === true ? 'diag.estimated' : 'diag.actual')
+        const evidenceStatus = status => status === 'done' ? tt(t, 'done')
+          : status === 'in_progress' ? tt(t, 'step.running')
+            : status === 'removed' ? tt(t, 'evidence.removed') : tt(t, 'evidence.pending')
+        const workStepsForNode = (step, index) => {
+          const start = Number(step.at) || 0
+          const next = steps[index + 1]
+          const end = next !== undefined ? (Number(next.at) || Number.MAX_SAFE_INTEGER) : Number.MAX_SAFE_INTEGER
+          return workSteps.filter(event => Number(event.time) >= start && Number(event.time) < end)
+        }
+        const renderWorkStep = event => h('details', { className: 'dtp-work-step', key: event.id, onClick: e => e.stopPropagation(), onKeyDown: e => e.stopPropagation() },
+          h('summary', null, timeText(event.time) + ' · ' + String(event.title) + (event.status === 'error' ? ' · 错误' : '')),
+          event.summary !== '' ? h('div', { className: 'dtp-work-summary' }, event.summary) : null,
+          debug ? h('pre', null, JSON.stringify(event.raw ?? event, null, 2)) : null,
+        )
+        const evidenceCards = ledger === undefined ? [] : ledger.milestones.map(milestone => h('div', { className: 'dtp-evidence-item', key: milestone.id },
+          h('div', { className: 'dtp-evidence-head' },
+            h('strong', null, milestone.title),
+            h('span', { className: 'dtp-card-badge' }, evidenceStatus(milestone.status)),
+          ),
+          h('div', { className: 'dtp-evidence-id' }, tt(t, 'evidence.id', { id: milestone.id })),
+          h('div', { className: 'dtp-evidence-meta' }, tt(t, 'evidence.acceptance', { x: milestone.acceptance })),
+          h('details', { className: 'dtp-evidence-detail' },
+            h('summary', null, tt(t, 'evidence.items', { n: milestone.evidence.length })),
+            milestone.evidence.map(item => h('div', { className: 'dtp-evidence-entry', key: item.id },
+              timeText(item.at) + ' · ' + String(item.summary) + (item.status === 'failed' ? ' · 失败' : (item.status === 'passed' ? ' · 已验证' : '')),
+            )),
+          ),
+        ))
         const cards = steps.map((step, index) => {
           const closed = step.endedAt > 0
           const live = !closed && !done
@@ -2131,6 +2527,12 @@ window.__ModuleLoader__.load({
           const history = Array.isArray(step.correctionHistory) ? step.correctionHistory : []
           const rows = history.length > 0 ? history : (corrections > 0 ? [{ from: original, to: percent }] : [])
           const open = openCards[index] === true
+          const seq = stepNumber(step, index)
+          const linkedSteps = workStepsForNode(step, index)
+          const nodeUsage = diagnostic !== undefined && diagnostic.nodes !== undefined ? diagnostic.nodes[String(seq)] : undefined
+          const nodeEvents = diagnostic !== undefined && Array.isArray(diagnostic.events)
+            ? diagnostic.events.filter(event => event.nodeSeq !== null && event.nodeSeq !== undefined && Number(event.nodeSeq) === seq)
+            : []
           const toggle = () => setOpenCards(previous => ({ ...previous, [index]: !previous[index] }))
           return h(
             'div',
@@ -2174,29 +2576,55 @@ window.__ModuleLoader__.load({
                     ? tt(t, 'step.elapsed', { t: durationText(t, took) })
                     : tt(t, 'step.duration', { t: durationText(t, took) }),
                 ),
+                view === 'steps'
+                  ? h('span', { className: 'dtp-card-tokens' }, tt(t, 'view.linked', { n: linkedSteps.length }))
+                  : null,
+                view === 'progress' && nodeUsage !== undefined
+                  ? h('span', { className: 'dtp-card-tokens' }, tt(t, 'diag.total', { n: nodeUsage.total, kind: usageKind(nodeUsage) }) + ' · ' + tt(t, 'diag.calls', { n: nodeUsage.calls }))
+                  : null,
                 h('span', { className: 'dtp-card-toggle', 'aria-hidden': 'true' }, open ? '▾' : '▸'),
               ),
               h('div', { className: 'dtp-card-label' }, step.label),
               h('div', { className: 'dtp-card-meta' }, meta.join(' · ')),
-              closed && open
+              open
                 ? h(
                   'div',
                   { className: 'dtp-card-detail' },
-                  corrections === 0
-                    ? h('div', { className: 'dtp-card-correction' }, tt(t, 'card.noCorrection'))
-                    : [
-                      h('div', { className: 'dtp-card-correction dtp-card-correction-head' },
-                        tt(t, 'card.correctedCount', { n: corrections })),
-                      ...rows.map((item, rowIndex) => h(
-                        'div',
-                        { className: 'dtp-card-correction', key: 'correction-' + rowIndex },
-                        tt(t, 'card.correctionRow', {
-                          i: rowIndex + 1,
-                          from: Math.round(Number(item.from) || 0),
-                          to: Math.round(Number(item.to) || 0),
-                        }),
+                  closed
+                    ? (corrections === 0
+                      ? h('div', { className: 'dtp-card-correction' }, tt(t, 'card.noCorrection'))
+                      : [
+                        h('div', { className: 'dtp-card-correction dtp-card-correction-head' }, tt(t, 'card.correctedCount', { n: corrections })),
+                        ...rows.map((item, rowIndex) => h(
+                          'div', { className: 'dtp-card-correction', key: 'correction-' + rowIndex },
+                          tt(t, 'card.correctionRow', { i: rowIndex + 1, from: Math.round(Number(item.from) || 0), to: Math.round(Number(item.to) || 0) }),
+                        )),
+                      ])
+                    : null,
+                  view === 'steps'
+                    ? h('div', { className: 'dtp-work-links' },
+                      linkedSteps.length === 0
+                        ? h('div', { className: 'dtp-panel-note' }, tt(t, 'view.noLinked'))
+                        : linkedSteps.map(renderWorkStep),
+                    )
+                    : null,
+                  diagnostic !== undefined
+                    ? h('div', { className: 'dtp-diag' },
+                      h('div', { className: 'dtp-diag-summary' }, nodeUsage !== undefined
+                        ? tt(t, 'diag.total', { n: nodeUsage.total, kind: usageKind(nodeUsage) }) + ' · ' + tt(t, 'diag.calls', { n: nodeUsage.calls })
+                        : tt(t, 'diag.none')),
+                      ...nodeEvents.map(event => h('details', { className: 'dtp-diag-event', key: 'eval-' + event.id, onClick: event => event.stopPropagation(), onKeyDown: event => event.stopPropagation() },
+                        h('summary', null, '#' + String(event.id) + ' · ' + tt(t, 'diag.total', { n: event.usage.total, kind: usageKind(event.usage) }) + ' · ' + String(event.status)),
+                        event.error !== '' ? h('div', { className: 'dtp-diag-error' }, event.error) : null,
+                        h('div', { className: 'dtp-diag-caption' }, tt(t, 'diag.prompt')),
+                        h('pre', null, String(event.system ?? '') + '\n\n' + String(event.prompt ?? '')),
+                        h('div', { className: 'dtp-diag-caption' }, tt(t, 'diag.report')),
+                        h('pre', null, String(event.raw ?? '')),
+                        h('div', { className: 'dtp-diag-caption' }, tt(t, 'diag.parsed')),
+                        h('pre', null, JSON.stringify(event.judgement ?? null, null, 2)),
                       )),
-                    ],
+                    )
+                    : null,
                 )
                 : null,
             ),
@@ -2219,14 +2647,42 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dtp-panel-meta' },
                 h('span', { className: 'dtp-panel-count' }, tt(t, 'tab.count', { n: panelTotal })),
+              ledger !== undefined ? h('span', { className: 'dtp-panel-verified' }, tt(t, 'evidence.verified', { n: ledger.verifiedPercent })) : null,
+              ledger !== undefined && progress !== undefined && progress !== null && progress.source !== 'done' && progress.percent !== ledger.verifiedPercent
+                ? h('span', { className: 'dtp-panel-duration' }, tt(t, 'evidence.estimated', { n: progress.percent }))
+                : null,
                 totalMs > 0
                   ? h('span', { className: 'dtp-panel-duration' }, tt(t, 'tab.duration', { t: totalTimeText(t, totalMs) }))
                   : null,
+                (view === 'progress' || view === 'steps') && diagnostic !== undefined
+                  ? h('span', { className: 'dtp-panel-tokens' }, tt(t, 'diag.total', { n: diagnostic.total.total, kind: usageKind(diagnostic.total) }) + ' · ' + tt(t, 'diag.calls', { n: diagnostic.calls ?? diagnostic.events.length }))
+                  : null,
               ),
             ),
-            steps.length === 0
-              ? h('div', { className: 'dtp-panel-empty' }, tt(t, 'tab.empty'))
-              : h('div', { className: 'dtp-cards' }, cards),
+            h('div', { className: 'dtp-panel-tabs', role: 'tablist' },
+              (debug ? ['progress', 'steps', 'evidence', 'raw'] : ['progress', 'steps', 'evidence']).map(mode => h('button', {
+                key: mode, type: 'button', className: 'dtp-panel-tab', role: 'tab',
+                'aria-selected': view === mode, 'data-active': view === mode ? '' : undefined,
+                onClick: () => setView(mode),
+              }, tt(t, 'view.' + mode))),
+            ),
+            view === 'raw' ? h('div', { className: 'dtp-panel-note' }, tt(t, 'view.rawNote')) : null,
+            view === 'evidence' && ledger !== undefined ? h('div', { className: 'dtp-panel-note' }, tt(t, 'evidence.planVersion', { v: ledger.planVersion })) : null,
+            diagnostic !== undefined && (view === 'progress' || view === 'steps') ? h('div', { className: 'dtp-panel-debug' }, tt(t, 'diag.local')) : null,
+            diagnostic !== undefined && diagnostic.budgetExhausted === true && (view === 'progress' || view === 'steps')
+              ? h('div', { className: 'dtp-diag-error' }, tt(t, 'diag.budget'))
+              : null,
+            view === 'evidence'
+              ? (ledger === undefined
+                ? h('div', { className: 'dtp-panel-empty' }, tt(t, 'evidence.empty'))
+                : h('div', { className: 'dtp-evidence-list' }, evidenceCards))
+              : (view === 'raw'
+                ? (workSteps.length === 0
+                  ? h('div', { className: 'dtp-panel-empty' }, tt(t, 'tab.empty'))
+                  : h('div', { className: 'dtp-raw-steps' }, workSteps.map(renderWorkStep)))
+                : (steps.length === 0
+                  ? h('div', { className: 'dtp-panel-empty' }, tt(t, 'tab.empty'))
+                  : h('div', { className: 'dtp-cards' }, cards))),
           ),
         )
       }
@@ -2261,7 +2717,8 @@ window.__ModuleLoader__.load({
       return function FooterNodeAction(props) {
         const t = props.t
         const sessionId = props.sessionId
-        const judgements = useJudgements()
+        const judgements = useJudgements(sessionId)
+        const simpleSettings = useSimple()
         const state = React.useSyncExternalStore(
           listener => (sessions !== null && sessions !== undefined && sessions.list !== null
             && sessions.list !== undefined && typeof sessions.list.subscribe === 'function'
@@ -2297,7 +2754,7 @@ window.__ModuleLoader__.load({
             : undefined,
           Date.now(),
         )
-        const simple = simpleOf(judgements, sessionId, progress)
+        const simple = simpleOf(judgements, sessionId, progress, simpleSettings, Date.now())
         const known = sessionId !== undefined && progress !== undefined && progress !== null
           && progress.done === true && turn !== null && String(turn) === String(progress.turn) && !simple
         return h(
@@ -2330,19 +2787,42 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, DICT), 'dsh-task-progress: dictionaries')
         const judgements = createJudgementStore(JUDGE_URL)
-        const useJudgements = () => React.useSyncExternalStore(judgements.subscribe, judgements.getSnapshot)
+        const subscriptions = new Map()
+        const subscribeFor = sessionId => {
+          const key = typeof sessionId === 'string' && sessionId !== '' ? sessionId : ''
+          if (!subscriptions.has(key)) subscriptions.set(key, listener => judgements.subscribe(listener, key || undefined))
+          return subscriptions.get(key)
+        }
+        const useJudgements = sessionId => React.useSyncExternalStore(subscribeFor(sessionId), judgements.getSnapshot)
         const styleStore = createStyleStore()
         const useStyle = () => React.useSyncExternalStore(styleStore.subscribe, styleStore.getSnapshot)
         const simpleStore = createSimpleStore()
         const useSimple = () => React.useSyncExternalStore(simpleStore.subscribe, simpleStore.getSnapshot)
+        const debugStore = createDebugStore()
+        const useDebug = () => React.useSyncExternalStore(debugStore.subscribe, debugStore.getSnapshot)
+        const subscribeLocale = typeof ctx.locale.subscribe === 'function'
+          ? listener => ctx.locale.subscribe(listener)
+          : () => () => {}
+        const readLocale = () => {
+          try {
+            const snapshot = typeof ctx.locale.getLocale === 'function'
+              ? ctx.locale.getLocale()
+              : (typeof ctx.locale.getSnapshot === 'function' ? ctx.locale.getSnapshot() : undefined)
+            if (snapshot !== null && snapshot !== undefined && typeof snapshot.active === 'string' && snapshot.active !== '') {
+              return snapshot.active
+            }
+          } catch {}
+          return language()
+        }
+        const useLocaleId = () => React.useSyncExternalStore(subscribeLocale, readLocale)
         // Keep the Host sweep in step with the Settings thresholds from the first
         // render on, so a simple turn never spends an evaluation token.
         syncSimpleSettings(simpleStore.getSnapshot())
         const t = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : (key, params) => tt(null, key, params)
         const ProgressDock = makeProgressDock(useJudgements, useStyle, useSimple)
         const RowTrailing = makeRowTrailing(ctx.sessions, useJudgements, useStyle, useSimple)
-        const SettingsPage = makeSettingsPage(styleStore, useStyle, useJudgements, simpleStore, useSimple)
-        const NodePanel = makeNodePanel(useJudgements, ctx.sessions)
+        const SettingsPage = makeSettingsPage(styleStore, useStyle, useJudgements, simpleStore, useSimple, debugStore, useDebug, useLocaleId)
+        const NodePanel = makeNodePanel(useJudgements, ctx.sessions, useDebug)
         const openNodePanel = sessionId => {
           try { ctx.layout.openRightbar(true, false) } catch {}
           let attempts = 0

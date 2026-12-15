@@ -2,9 +2,16 @@
 
 [中文](README.md) · English
 
-A DeepSeek Harness (DSH) plugin that shows how far the current task has got, both in the session and on the sidebar row. Each time the model moves to a new node within the current turn, the previous node leaves a node on the progress bar.
+An **enhanced work-steps and progress view** for the current DeepSeek Harness (DSH) turn: it keeps the progress strip and semantic nodes, and uses real events to show what the model did, what it is doing and what comes next.
 
-![dsh-task-progress](https://img.shields.io/badge/DSH-0.2.2--rc.1-4176e6) ![license](https://img.shields.io/badge/license-MIT-green)
+![dsh-task-progress](https://img.shields.io/badge/DSH-0.3.0--rc.2-4176e6) ![license](https://img.shields.io/badge/license-MIT-green)
+
+## Positioning and scope
+
+The plugin turns the current turn into a reviewable progress and work-steps view: the strip, nodes and durations answer "how far"; the Progress, Enhanced steps, Evidence and Raw steps views answer "what happened and why". A todo plan gives verified progress from an evidence ledger; when you need to check the evaluator, off-by-default local diagnostics show its basis and token use.
+
+- **In scope**: the current turn's progress strip, node rail and session/reply entry points; the four Nodes-sidebar views; stable todo IDs, plan versions, acceptance conditions and verified-versus-estimated progress; simple tasks, appearance settings, off-by-default local diagnostics and the token budget; the Settings changelog.
+- **Out of scope**: cross-turn goals or project milestone management; hiding, disabling or taking over DSH's standard/detailed work steps; treating a model estimate as verified acceptance or a local token estimate as billing evidence. Nodes, evidence, statistics and diagnostics all belong to the current turn only.
 
 ## Scene previews
 
@@ -33,15 +40,15 @@ It appears only while a session runs and lingers briefly after it ends; history 
 
 Nodes belong to the current turn only and do not record earlier turns:
 
-- Whenever model self-report or the side-channel evaluator names a new "current node", the previous node counts as finished and leaves a **filled node** at the percentage where it was last seen. A rephrased report for the same work updates the open node instead of adding a duplicate; numbered nodes ("milestone 1 / 2") stay separate. The Host only asks the evaluator again after new turn activity (a tool call or assistant output); an idle turn reuses its last estimate, and a steady percentage with a related milestone only updates the open node.
+- Whenever model self-report or the side-channel evaluator names a new "current node", the previous node counts as finished and leaves a **filled node** at the percentage where it was last seen. An identical label updates the open node. A changed label closes history only when the current node is already beyond completed history and the new observation advances it again; equal, catch-up or downward estimates only update current activity. The Host asks again after new turn activity (a tool call, tool result or assistant output); an idle turn reuses its last estimate.
 - The current node is an **outlined node** at the bar's current percentage.
 - The running node carries a slow pulse ripple (disabled by the system's reduced-motion preference).
 - Hovering any node opens a detail card: which node, finished / in progress, its **final percentage**, label and phase; finished nodes show the completion time and how long that segment took (from appearing to being replaced), the current node shows elapsed time and the *next step*.
 - Nodes are Tab-focusable and show the same detail on focus.
 - Up to **500** nodes are kept per turn; the strip folds nodes by its real pixel width — close nodes share one counted node on a short strip and return to their own positions when it grows.
-- A normally completed turn closes its last node at **100%** only when the gap is at most **25 points** (or the rail has just node 0); the correction is recorded. A larger gap keeps the real final percentage instead of fabricating a jump, and the Sidebar header shows an **Done** badge. Early-ended turns keep their last percentage.
+- A normally completed turn always closes its last node at **100%** and records the correction, matching the large percentage and Sidebar completion state. Early-ended turns keep their last real percentage. This scope is the current turn only, never the overall goal of a cross-turn conversation.
 - A counted cluster's hover card shows each member's label in **bold primary text** between its number and percentage.
-- Nodes are numbered from **0**: the first finished node is "Node 0", with the current node next. Node 0 is always 0%: it covers the time before any work was recorded, when only the task description was known (on a normally completed turn it closes at 100% if it is the only node). Recorded percentages never drop: an estimate below the previous node is clamped to it, and older rails are repaired with a correction record on the next observation.
+- Nodes are numbered from **0**: the first finished node is "Node 0", with the current node next. Node 0 is always 0%: it covers the time before any work was recorded, when only the task description was known (on a normally completed turn it closes at 100% if it is the only node). Completed percentages never drop, and inversions in older completed history are repaired with a correction record. The open node keeps the newest real estimate, including a drop below the previous completed node, so history rescaling cannot lose that estimate.
 - Node numbers come from the Host's stable `seq`: they keep counting after the retained window (500 nodes) instead of restarting at 0; a counted node's hover card lists its members.
 - Subagent sessions record a rail too: the Host samples every 4 s and keeps finished sessions' rails (bounded to 400), so opening a finished subagent still shows its nodes.
 - Close nodes fold into a counted node on a short strip and unfold as the strip grows, so none is pushed outside the rail.
@@ -68,7 +75,28 @@ A turn with no tool call, no `report_progress` call, and short text and duration
 - the sidebar ring, the footer glyph and the Nodes page stay hidden;
 - a later tool call switches the turn back to normal progress automatically.
 
-The switch and both thresholds live in **Settings → Task progress → Simple tasks**.
+The switch and both thresholds live in **Settings → Task progress → Simple tasks**. Disabling the side-channel judge does not disable simple-task mode; the client uses the same thresholds as a fallback until the Host flag arrives or when the request fails.
+
+### Enhanced steps and raw fallback
+
+The progress bar and current-turn semantic nodes remain. The Nodes sidebar now offers four views:
+
+- **Progress**: existing percentages, nodes, durations, corrections and local token totals;
+- **Enhanced steps**: expand a semantic node to inspect its linked raw actions, outcomes and original event details;
+- **Evidence**: stable node IDs, acceptance conditions, state transitions and evidence details;
+- **Raw steps**: a chronological list of current-turn DSH events, including unknown events and their original objects.
+
+With a todo plan, content receives a stable ID: reordering preserves it, while edits change the plan version. Completed items deterministically produce the verified percentage alongside the model estimate. Evidence-backed turns skip the side-channel evaluator entirely; turns without a plan retain the estimate fallback. Normal completion stays at 100%, while incomplete acceptance remains visible in Evidence.
+
+Facts always come from the committed DSH event log; evaluation never rewrites them. This change does not hide or disable DSH's standard/detailed work steps. Enable Local diagnostics in Settings to access the Raw steps fallback. Scope remains the current turn only. See [docs/STATUS.md](docs/STATUS.md) for scope and implementation status.
+
+### Local token diagnostics (temporary)
+
+For local evaluation and testing, still scoped to the current turn only. It is off by default and enabled explicitly in Settings. The Nodes header shows total side-channel tokens and calls; each node card shows its own tokens. Expanding a node exposes the submitted system + user prompt, raw report and parsed progress for each evaluation.
+
+Complete provider usage is labelled **provider usage**; otherwise the total is a **local estimate**, not billing evidence. Prompts may contain task text and tool results. They stay only in local Host and page memory and are not written to the session log. This temporary capability is now explicitly opt-in; disabling it hides tokens, prompts, reports and raw tool events.
+
+The row setting `tokenBudget` limits side-channel evaluation per turn (default 90,000). Reaching the estimated budget stops model calls while deterministic local progress continues.
 
 ### Completed-task entry
 
@@ -87,7 +115,7 @@ The plugin icon (the one shown under Settings → Plugins) is `icon.svg`; the **
 The evaluator is always **the session's own model**, through two channels:
 
 1. **In-session tool `report_progress`** (preferred): `percent`, `phase` (plan / execute / verify / deliver), `milestone`, optional `next`, `eta_min`, `revised`. The tool description pins a scale: 0 not started, 25 plan settled, 50 half the work done, 75 verifying, 100 delivered and verified.
-2. **Side-channel evaluator** (fallback): models often ignore such "telemetry" tools, so while a turn is open and the last self-report is stale, the host sends one short request on the session's current model route. The input is a compressed digest of **this turn only** (user request, plan, todos, last 8 tool calls, per-tool counts, the last 6 tool results including failures, last assistant output, minutes elapsed), capped at ~1.1k tokens; the output is forced to a single JSON line. The cadence adapts to turn age: about 60 s for the first three minutes, then `judgeIntervalMs` (default 180 s); the evaluator is only asked again after new turn activity. Results live in memory and the page reads them every 2 seconds from a read-only route.
+2. **Side-channel evaluator** (fallback): models often ignore such "telemetry" tools, so while a turn is open and the last self-report is stale, the host sends one short request on the session's current model route. The input is a compressed digest of **this turn only** (user request, plan, todos, last 4 tool calls, per-tool counts, the last 4 tool results including failures, last assistant output, minutes elapsed), capped at ~1.1k tokens; input and output use compact JSON fields; the exact submitted content is inspectable in local diagnostics. The cadence adapts to turn age: about 60 s for the first three minutes, then `judgeIntervalMs` (default 180 s); the evaluator is only asked again after new turn activity. Results live in memory and the page reads them every 2 seconds from a read-only route. Node rails are returned only for sessions with an active subscription, rather than polling every retained session in full.
 
 Merge priority: **fresh model self-report (within 3 minutes) > side-channel evaluation > todo ratio > nothing**. When none exists the bar shows "evaluating" and elapsed time instead of inventing a number. The node rail uses the same priority to pick the node on display.
 
@@ -156,9 +184,10 @@ Precedence: **settings page > row config > theme default**. Row config lives in 
     simpleChars: 1200
     rescore: auto
     rescoreIntervalMs: 120000
+    tokenBudget: 90000
 ```
 
-Other fields: `enableTool`, `minStep`, `todoBaseline`, `judge`, `judgeIntervalMs`, `simpleMode`, `simpleSeconds`, `simpleChars`, `rescore`, `rescoreIntervalMs` (reload the plugin after changing them); appearance can also be set in row config as `barHeight` / `barColor` / `textFontSize` / `listFontSize`. You can also set the CSS variables `--dtp-bar-height` / `--dtp-bar-color` / `--dtp-font-size` / `--dtp-list-font-size`. The section ends with a live preview (one completed node and the current node): hovering the bar grows it, and hovering a node opens its detail card.
+Other fields: `enableTool`, `minStep`, `todoBaseline`, `judge`, `judgeIntervalMs`, `simpleMode`, `simpleSeconds`, `simpleChars`, `rescore`, `rescoreIntervalMs`, `tokenBudget` (reload the plugin after changing them); appearance can also be set in row config as `barHeight` / `barColor` / `textFontSize` / `listFontSize`. You can also set the CSS variables `--dtp-bar-height` / `--dtp-bar-color` / `--dtp-font-size` / `--dtp-list-font-size`. The section ends with a live preview (one completed node and the current node): hovering the bar grows it, and hovering a node opens its detail card.
 
 ## Layout
 
@@ -168,8 +197,12 @@ dsh-task-progress/
 ├─ cordis.patch.yml   a single insert host row
 ├─ index.js           Host half: projection, side-channel evaluator, node observation, read-only route
 ├─ lib/progress.js    progress merging and the todo fallback
+├─ lib/agent-tools.js local per-Agent tool registry for the current ctx.tools.include()
 ├─ lib/judge.js       evaluator digest and JSON contract
-├─ lib/steps.js       node rail reducer (max 10 steps per turn)
+├─ lib/steps.js       node rail reducer (latest 500 nodes per turn)
+├─ lib/worksteps.js   current-turn raw-event normalization and fact preservation
+├─ lib/evidence.js    stable todo IDs, evidence ledger and verified progress
+├─ lib/telemetry.js   local token usage/estimation and aggregation
 ├─ client.js          browser half: bar, nodes, sidebar ring, settings page
 ├─ locale/{zh,en}.json titles/descriptions shown by the plugin manager
 ├─ docs/              design and implementation notes
@@ -184,11 +217,12 @@ dsh-task-progress/
 
 ## Releases
 
-Version history lives in [CHANGELOG.md](CHANGELOG.md). GitHub Releases are created by `.github/workflows/release.yml` when `main` is pushed:
+Version history lives in [CHANGELOG.md](CHANGELOG.md) (English, used for releases) and [CHANGELOG.zh.md](CHANGELOG.zh.md) (Chinese, shown by Settings in Chinese locales). GitHub Releases are created by `.github/workflows/release.yml` when `main` is pushed:
 
 1. Set the new version in `package.json`'s `version`.
 2. Add a `## [x.y.z] - YYYY-MM-DD` section at the top of `CHANGELOG.md`, with `### Added` / `### Changed` / `### Fixed` as needed.
-3. Commit and push to `main`. When the version has no `vx.y.z` release yet, the workflow creates the tag and Release from that CHANGELOG section; an unchanged version is skipped.
+3. Add the matching Chinese section at the top of `CHANGELOG.zh.md` for the Settings changelog in Chinese DSH locales.
+4. Commit and push to `main`. When the version has no `vx.y.z` release yet, the workflow creates the tag and Release from that CHANGELOG section; an unchanged version is skipped.
 
 Manual: `gh release create vx.y.z --target <commit> --title vx.y.z --notes-file <(node scripts/changelog-section.mjs x.y.z)`.
 

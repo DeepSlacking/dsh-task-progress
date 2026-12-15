@@ -113,6 +113,13 @@ test('an aborted turn keeps its last percentage and is marked early', () => {
   ])
   assert.equal(completed.endedEarly, false)
   assert.equal(completed.percent, 100)
+  const maxTokens = fold([
+    ...task,
+    report(1, 1_500, { percent: 90, phase: 'deliver', milestone: '续写完成' }),
+    { type: 'turn/end', time: 5_000, data: { turn: 1, reason: { kind: 'max-tokens' } } },
+  ])
+  assert.equal(maxTokens.endedEarly, false, 'sticky max-tokens can follow later normal steps')
+  assert.equal(maxTokens.percent, 100)
 })
 
 test('judge cadence adapts to turn age and backs off per session', () => {
@@ -121,7 +128,7 @@ test('judge cadence adapts to turn age and backs off per session', () => {
   assert.equal(adaptiveJudgeGap(700_000, 180_000), 180_000)
   assert.equal(adaptiveJudgeGap(240_000, 120_000), 120_000)
   assert.equal(adaptiveJudgeGap(10_000, 20_000), 20_000, 'the configured interval is a floor for the gap')
-  assert.equal(activitySignature({ turn: 2, updatedAt: 10, tools: 1, step: 3, taskChars: 5, replyChars: 7 }), '2:10:1:3:5:7')
+  assert.equal(activitySignature({ turn: 2, updatedAt: 10, tools: 1, step: 3, taskChars: 5, replyChars: 7 }), '2:10:1:3:5:7:0')
   assert.notEqual(
     activitySignature({ turn: 2, updatedAt: 10, tools: 1, step: 3 }),
     activitySignature({ turn: 2, updatedAt: 11, tools: 1, step: 3 }),
@@ -169,7 +176,7 @@ test('digest describes only the requested turn in a continued session', () => {
   assert.equal(digest.task, '调整任务进度条插件')
   assert.equal(digest.lastAssistant, '新任务的回答')
   assert.equal(digest.minutes, 0)
-  assert.deepEqual(digest.tools, ['report_progress({"percent":20,"phase":"plan","milestone":"已定位问题","next":"改三处逻辑"})'])
+  assert.deepEqual(digest.tools, ['report_progress({"percent":20,"phase":"plan","milestone":"已定位问题")'], 'tool arguments use the compact cap')
 })
 
 test('digest includes the turn plan, tool counts and recent tool results', () => {
@@ -178,9 +185,9 @@ test('digest includes the turn plan, tool counts and recent tool results', () =>
     userMessage('改插件', 1_100),
     assistant('先看代码再改', 1, 1, 1_200),
     { type: 'tool/call', time: 1_300, data: { turn: 1, name: 'bash', callId: 'c1', arguments: '{"command":"npm test"}' } },
-    { type: 'tool/result', time: 1_400, data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: 'all tests passed\nexit 0' }], isError: false } } },
+    { type: 'tool/result', time: 1_400, data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'all tests passed\nexit 0' }], isError: false } } },
     { type: 'tool/call', time: 1_500, data: { turn: 1, name: 'edit', callId: 'c2', arguments: '{}' } },
-    { type: 'tool/result', time: 1_600, data: { message: { toolCallId: 'c2', content: [{ type: 'text', text: 'file not found' }], isError: true } } },
+    { type: 'tool/result', time: 1_600, data: { turn: 1, step: 2, message: { toolCallId: 'c2', content: [{ type: 'text', text: 'file not found' }], isError: true } } },
     assistant('改完了', 1, 2, 1_700),
   ]
   const digest = buildDigest(events, 1)
@@ -227,7 +234,8 @@ test('the evaluator can return the optional history anchor', () => {
 test('a rescale request carries the node list only when asked', () => {
   const digest = { task: 'x' }
   const nodes = [{ i: 0, p: 10, done: true, label: 'a' }]
-  assert.equal(buildJudgeInput(digest), JSON.stringify(digest))
+  assert.equal(JSON.parse(buildJudgeInput(digest)).t, 'x')
+  assert.equal(JSON.parse(buildJudgeInput(digest)).task, undefined, 'long field names stay out of the compact prompt')
   assert.equal(JSON.parse(buildJudgeInput(digest, nodes)).nodes[0].label, 'a')
 })
 
@@ -243,6 +251,9 @@ test('judge output parsing rejects unusable estimates', () => {
   assert.equal(parseJudgement('{"percent":120}'), null)
   assert.equal(parseJudgement('no json here'), null)
   assert.match(JUDGE_SYSTEM, /one turn/)
+  assert.deepEqual(parseJudgement('{"p":42,"ph":"verify","m":"短字段","n":"继续","eta":2}'), {
+    percent: 42, phase: 'verify', milestone: '短字段', next: '继续', etaMin: 2, anchor: null,
+  })
 })
 
 /** One arbitrary tool call in a turn. */
@@ -265,6 +276,20 @@ test('the fold counts tool calls and message characters for simple-task detectio
     toolCall(2, 1_200, 'report_progress'),
   ])
   assert.equal(withTools.tools, 2)
+})
+
+test('a real tool result advances judge activity without changing the estimate', () => {
+  const called = fold([turnStart(1, 1_000), userMessage('运行测试', 1_050), toolCall(1, 1_100)])
+  const result = {
+    type: 'tool/result', time: 1_200,
+    data: { turn: 1, step: 1, message: { toolCallId: 'c1', content: [{ type: 'text', text: 'passed' }] } },
+  }
+  const received = applyProgress(called, result)
+  assert.equal(received.toolResults, 1)
+  assert.equal(received.percent, called.percent)
+  assert.equal(received.updatedAt, called.updatedAt)
+  assert.notEqual(activitySignature(received), activitySignature(called))
+  assert.equal(applyProgress(called, { ...result, data: { ...result.data, turn: 2 } }), called)
 })
 
 test('a new turn resets the simple-task counters', () => {
